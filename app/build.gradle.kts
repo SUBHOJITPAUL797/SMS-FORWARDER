@@ -30,7 +30,7 @@ android {
       if (keystoreFile.exists()) {
         storeFile = keystoreFile
         storePassword = System.getenv("STORE_PASSWORD") ?: ""
-        keyAlias = "upload"
+        keyAlias = System.getenv("KEY_ALIAS")?.ifBlank { null } ?: "upload"
         keyPassword = System.getenv("KEY_PASSWORD") ?: ""
       }
     }

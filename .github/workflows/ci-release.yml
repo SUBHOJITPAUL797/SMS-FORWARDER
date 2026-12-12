@@ -1,0 +1,302 @@
+name: Android CI/CD Test, Audit & Release
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Build signed release APK and publish GitHub Release after tests & audit pass"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-ci-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test_and_audit:
+    name: Test & Security Audit
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip ci]')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle & Cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Configuration & Security Audit
+        run: |
+          echo "Checking release signing fallback configuration in app/build.gradle.kts..."
+          grep -q "signingConfig =" app/build.gradle.kts || {
+            echo "ERROR: release buildType must define signingConfig in app/build.gradle.kts"
+            exit 1
+          }
+
+          echo "Checking that no keystore or private env files are committed in Git..."
+          COMMITTED_SECRETS=$(git ls-files '*.jks' '*.keystore' '.env' 'app/google-services.json')
+          if [ -n "$COMMITTED_SECRETS" ]; then
+            echo "ERROR: Sensitive files should not be tracked in Git:"
+            echo "$COMMITTED_SECRETS"
+            exit 1
+          fi
+
+          echo "Checking firestore.rules presence..."
+          test -s firestore.rules || {
+            echo "ERROR: firestore.rules is missing or empty"
+            exit 1
+          }
+          echo "Security & configuration audit passed."
+
+      - name: Run Unit Tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Run Android Lint Audit
+        run: ./gradlew lintDebug --no-daemon
+
+      - name: Upload Test & Lint Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-and-lint-reports
+          path: |
+            app/build/reports/tests/
+            app/build/reports/lint-results-debug*
+          retention-days: 14
+
+  build_and_release:
+    name: Build, Sign & Publish GitHub Release
+    needs: test_and_audit
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[skip ci]')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    runs-on: ubuntu-latest
+    env:
+      EXPECTED_CERT_SHA256: "3ddef8eea188f5abfff9e8958842483703c05a196253d4e172836f41a1ddee1f"
+
+    steps:
+      - name: Checkout full repository history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle & Cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Decode Release Signing Keystore
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          if [ -z "$SIGNING_KEYSTORE_BASE64" ] || [ -z "$SIGNING_KEY_ALIAS" ] || [ -z "$SIGNING_STORE_PASSWORD" ] || [ -z "$SIGNING_KEY_PASSWORD" ]; then
+            echo "ERROR: Missing signing secrets (SIGNING_KEYSTORE_BASE64, SIGNING_KEY_ALIAS, SIGNING_STORE_PASSWORD, SIGNING_KEY_PASSWORD)."
+            echo "Configure them in GitHub Repository Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/release-keystore.jks"
+          chmod 600 "${{ runner.temp }}/release-keystore.jks"
+
+      - name: Resolve & Auto-Bump Version (if not already bumped)
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git fetch --tags origin --force
+          python3 - <<'PYEOF'
+          import os, re, subprocess
+
+          gradle_path = "app/build.gradle.kts"
+          with open(gradle_path, "r", encoding="utf-8") as f:
+              content = f.read()
+
+          code_match = re.search(r"versionCode\s*=\s*(\d+)", content)
+          name_match = re.search(r'versionName\s*=\s*"([^"]+)"', content)
+          if not code_match or not name_match:
+              raise SystemExit("Could not locate versionCode / versionName in app/build.gradle.kts")
+
+          cur_code = int(code_match.group(1))
+          cur_name = name_match.group(1).strip()
+
+          def semver_tuple(v):
+              v = v.lstrip("v")
+              parts = [int(x) for x in v.split(".") if x.isdigit()]
+              while len(parts) < 3:
+                  parts.append(0)
+              return tuple(parts[:3])
+
+          tags_raw = subprocess.check_output(["git", "tag", "-l", "v*"], text=True).splitlines()
+          existing_tags = set(t.strip() for t in tags_raw if t.strip())
+
+          best_tag_ver = (0, 0, 0)
+          prev_tag = ""
+          for t in existing_tags:
+              if re.match(r"^v\d+\.\d+\.\d+$", t):
+                  vt = semver_tuple(t)
+                  if vt > best_tag_ver:
+                      best_tag_ver = vt
+                      prev_tag = t
+
+          def tag_or_release_exists(ver_name):
+              tag = f"v{ver_name}"
+              if tag in existing_tags:
+                  return True
+              res = subprocess.run(["gh", "release", "view", tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              return res.returncode == 0
+
+          if not tag_or_release_exists(cur_name):
+              target_code = cur_code
+              target_name = cur_name
+              did_bump = "false"
+          else:
+              base_ver = max(semver_tuple(cur_name), best_tag_ver)
+              major, minor, patch = base_ver
+              while True:
+                  patch += 1
+                  candidate = f"{major}.{minor}.{patch}"
+                  if not tag_or_release_exists(candidate):
+                      target_name = candidate
+                      break
+              target_code = cur_code + 1
+              line_sep = "\r\n" if "\r\n" in content else "\n"
+              new_content = re.sub(r"(versionCode\s*=\s*)\d+", rf"\g<1>{target_code}", content, count=1)
+              new_content = re.sub(r'(versionName\s*=\s*)"[^"]+"', rf'\g<1>"{target_name}"', new_content, count=1)
+              with open(gradle_path, "w", encoding="utf-8", newline="") as f:
+                  f.write(new_content.replace("\r\n", "\n").replace("\n", line_sep))
+              did_bump = "true"
+
+          print(f"Resolved release version: v{target_name} (code {target_code}), auto_bumped={did_bump}, prev_tag={prev_tag}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version_name={target_name}\n")
+              out.write(f"version_code={target_code}\n")
+              out.write(f"did_bump={did_bump}\n")
+              out.write(f"prev_tag={prev_tag}\n")
+          PYEOF
+
+      - name: Assemble Signed Release APK
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release-keystore.jks
+          KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          ./gradlew assembleRelease --no-daemon
+
+          RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+
+          if [ ! -f "$RELEASE_APK" ]; then
+            echo "ERROR: Signed release APK not found at $RELEASE_APK"
+            exit 1
+          fi
+          if [ -f "$UNSIGNED_APK" ]; then
+            echo "ERROR: Unsigned APK detected at $UNSIGNED_APK! Aborting release."
+            exit 1
+          fi
+
+      - name: Verify APK V2 Signature & Certificate Digest
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER=$(find "$SDK_DIR/build-tools" -name "apksigner" | sort -V | tail -n1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "ERROR: apksigner not found in $SDK_DIR/build-tools"
+            exit 1
+          fi
+          echo "Using apksigner: $APKSIGNER"
+          "$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk | tee apksigner-verify.txt
+
+          grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" apksigner-verify.txt || {
+            echo "ERROR: APK is not verified with APK Signature Scheme v2!"
+            exit 1
+          }
+          grep -qi "$EXPECTED_CERT_SHA256" apksigner-verify.txt || {
+            echo "ERROR: APK certificate SHA-256 does NOT match expected $EXPECTED_CERT_SHA256!"
+            exit 1
+          }
+          echo "Signature verification passed: matches official SHA-256 $EXPECTED_CERT_SHA256"
+
+      - name: Commit Version Bump, Tag & Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          DID_BUMP: ${{ steps.version.outputs.did_bump }}
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+        run: |
+          APK_ASSET="SMS-Forwarder-v${VERSION_NAME}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$APK_ASSET"
+
+          # Generate changelog from commits since previous release tag
+          if [ -n "$PREV_TAG" ] && git rev-parse -q --verify "refs/tags/$PREV_TAG" >/dev/null; then
+            COMMIT_LOG=$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s (%h)" | grep -v '\[skip ci\]' || true)
+          else
+            COMMIT_LOG=$(git log -n 5 --no-merges --pretty=format:"- %s (%h)" | grep -v '\[skip ci\]' || true)
+          fi
+          if [ -z "$COMMIT_LOG" ]; then
+            COMMIT_LOG="- Automated CI/CD build, test verification, and maintenance release."
+          fi
+
+          cat > release-notes.md <<EOF
+          ### Changes in v${VERSION_NAME} (Build ${VERSION_CODE}):
+          ${COMMIT_LOG}
+
+          ---
+          **CI/CD Verification:**
+          - Unit Tests (\`testDebugUnitTest\`): Passed
+          - Android Lint & Security Audit (\`lintDebug\`): Passed
+          - Release Build (\`assembleRelease\`): Signed & V2 Verified (\`${EXPECTED_CERT_SHA256}\`)
+          EOF
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ "$DID_BUMP" = "true" ]; then
+            git add app/build.gradle.kts
+            git commit -m "Bump version to v${VERSION_NAME} (code ${VERSION_CODE}) [skip ci]"
+            git pull --rebase origin main
+            git tag "v${VERSION_NAME}"
+            git push origin HEAD:main "refs/tags/v${VERSION_NAME}"
+          else
+            git tag "v${VERSION_NAME}"
+            git push origin "refs/tags/v${VERSION_NAME}"
+          fi
+
+          gh release create "v${VERSION_NAME}" "$APK_ASSET" \
+            --title "SMS Forwarder v${VERSION_NAME}" \
+            --notes-file release-notes.md
+
+          gh release view "v${VERSION_NAME}"
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${{ runner.temp }}/release-keystore.jks" apksigner-verify.txt release-notes.md
