@@ -63,7 +63,12 @@ object SimUtils {
                     val carrier = info.carrierName?.toString()?.ifBlank { null } ?: "Carrier"
                     
                     var phoneNum: String? = null
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.READ_PHONE_NUMBERS
+                        ) == PackageManager.PERMISSION_GRANTED
+                    ) {
                         try {
                             phoneNum = sm.getPhoneNumber(info.subscriptionId).ifBlank { null }
                         } catch (_: Exception) {}
