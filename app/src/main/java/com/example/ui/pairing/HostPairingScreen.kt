@@ -88,6 +88,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.EmeraldBright
@@ -110,6 +112,12 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
 
+private sealed interface HostScannerState {
+    data object Idle : HostScannerState
+    data object PermissionDenied : HostScannerState
+    data object Scanning : HostScannerState
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HostPairingScreen(
@@ -121,24 +129,31 @@ fun HostPairingScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val focusManager = LocalFocusManager.current
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     var codeInput by remember { mutableStateOf("") }
-    var showQrScanner by remember { mutableStateOf(false) }
-    var hasCameraPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        )
+    var scannerState by remember { mutableStateOf<HostScannerState>(HostScannerState.Idle) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME &&
+                scannerState is HostScannerState.PermissionDenied &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            ) {
+                scannerState = HostScannerState.Idle
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    var permissionDeniedOnce by remember { mutableStateOf(false) }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
-        hasCameraPermission = isGranted
-        if (isGranted) {
-            showQrScanner = true
+        scannerState = if (isGranted) {
+            HostScannerState.Scanning
         } else {
-            permissionDeniedOnce = true
+            HostScannerState.PermissionDenied
         }
     }
 
@@ -157,20 +172,20 @@ fun HostPairingScreen(
     }
 
     // Full-screen QR scanner overlay
-    if (showQrScanner) {
+    if (scannerState is HostScannerState.Scanning) {
         QrScannerOverlay(
             instructionText = "Point camera at Client's QR Code",
             onCodeScanned = { rawValue ->
                 val parsed = QrCodeUtils.parseScannedQr(rawValue)
                 if (parsed != null) {
-                    showQrScanner = false
+                    scannerState = HostScannerState.Idle
                     viewModel.pairAsHost(parsed)
                     true
                 } else {
                     false
                 }
             },
-            onDismiss = { showQrScanner = false }
+            onDismiss = { scannerState = HostScannerState.Idle }
         )
         return
     }
@@ -245,8 +260,7 @@ fun HostPairingScreen(
                 Button(
                     onClick = {
                         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                            hasCameraPermission = true
-                            showQrScanner = true
+                            scannerState = HostScannerState.Scanning
                         } else {
                             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                         }
@@ -272,7 +286,7 @@ fun HostPairingScreen(
                     )
                 }
 
-                if (permissionDeniedOnce && !hasCameraPermission) {
+                if (scannerState is HostScannerState.PermissionDenied) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
                         text = "Camera access is needed to scan the QR code on the Client device.",

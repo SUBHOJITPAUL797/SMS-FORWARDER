@@ -185,7 +185,7 @@ private sealed interface ClientModalState {
     data object None : ClientModalState
     data object PermissionSheet : ClientModalState
     data object HostLinkSheet : ClientModalState
-    data class SyncScopeSheet(val isCallMode: Boolean) : ClientModalState
+    data class SyncScopeSheet(val isCallMode: Boolean, val isSyncing: Boolean = false) : ClientModalState
     data object DestinationNumberSheet : ClientModalState
     data object QuotaSettingsSheet : ClientModalState
     data object LocationKeywordSheet : ClientModalState
@@ -237,7 +237,6 @@ fun ClientHomeScreen(
 
     var activeModal by remember { mutableStateOf<ClientModalState>(ClientModalState.None) }
     var selectedSyncScope by remember { mutableStateOf(InboxSyncScope.LAST_7_DAYS) }
-    var isSyncingHistory by remember { mutableStateOf(false) }
     var isTestingGps by remember { mutableStateOf(false) }
     var isCheckingUpdate by remember { mutableStateOf(false) }
 
@@ -287,7 +286,7 @@ fun ClientHomeScreen(
 
     val isModalDismissible = when (val m = activeModal) {
         ClientModalState.None -> false
-        is ClientModalState.SyncScopeSheet -> !isSyncingHistory
+        is ClientModalState.SyncScopeSheet -> !m.isSyncing
         is ClientModalState.UpdateAvailable -> !m.info.isCritical
         else -> true
     }
@@ -630,41 +629,41 @@ fun ClientHomeScreen(
             HistoryImportModalSheet(
                 isCallMode = modal.isCallMode,
                 selectedScope = selectedSyncScope,
-                isSyncing = isSyncingHistory,
-                onSelectScope = { selectedSyncScope = it },
+                isSyncing = modal.isSyncing,
+                onSelectScope = { if (!modal.isSyncing) selectedSyncScope = it },
                 onStartSync = {
-                    isSyncingHistory = true
-                    if (modal.isCallMode) {
-                        viewModel.syncRealCallLog(selectedSyncScope) { result, success ->
-                            isSyncingHistory = false
-                            activeModal = ClientModalState.None
-                            if (success && result != null) {
-                                Toast.makeText(
-                                    context,
-                                    "Call Log Synced: ${result.newImported} newly queued (${result.totalFound} scanned)",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                            } else {
-                                Toast.makeText(context, "Grant Call Log permission first", Toast.LENGTH_SHORT).show()
+                    if (!modal.isSyncing) {
+                        activeModal = modal.copy(isSyncing = true)
+                        if (modal.isCallMode) {
+                            viewModel.syncRealCallLog(selectedSyncScope) { result, success ->
+                                activeModal = ClientModalState.None
+                                if (success && result != null) {
+                                    Toast.makeText(
+                                        context,
+                                        "Call Log Synced: ${result.newImported} newly queued (${result.totalFound} scanned)",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                } else {
+                                    Toast.makeText(context, "Grant Call Log permission first", Toast.LENGTH_SHORT).show()
+                                }
                             }
-                        }
-                    } else {
-                        viewModel.syncRealInbox(selectedSyncScope) { result, success ->
-                            isSyncingHistory = false
-                            activeModal = ClientModalState.None
-                            if (success && result != null) {
-                                Toast.makeText(
-                                    context,
-                                    "SMS Inbox Synced: ${result.newImported} newly queued (${result.totalFound} scanned)",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                            } else {
-                                Toast.makeText(context, "Grant SMS permission first", Toast.LENGTH_SHORT).show()
+                        } else {
+                            viewModel.syncRealInbox(selectedSyncScope) { result, success ->
+                                activeModal = ClientModalState.None
+                                if (success && result != null) {
+                                    Toast.makeText(
+                                        context,
+                                        "SMS Inbox Synced: ${result.newImported} newly queued (${result.totalFound} scanned)",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                } else {
+                                    Toast.makeText(context, "Grant SMS permission first", Toast.LENGTH_SHORT).show()
+                                }
                             }
                         }
                     }
                 },
-                onDismiss = { if (!isSyncingHistory) activeModal = ClientModalState.None }
+                onDismiss = { if (!modal.isSyncing) activeModal = ClientModalState.None }
             )
         }
 
@@ -917,12 +916,15 @@ fun ClientHomeScreen(
                                     if (!isCheckingUpdate) {
                                         isCheckingUpdate = true
                                         scope.launch {
-                                            val info = UpdateChecker.checkForUpdates(context)
-                                            isCheckingUpdate = false
-                                            if (info.hasUpdate) {
-                                                activeModal = ClientModalState.UpdateAvailable(info)
-                                            } else {
-                                                Toast.makeText(context, "You are on the latest version (${info.currentVersion})", Toast.LENGTH_SHORT).show()
+                                            try {
+                                                val info = UpdateChecker.checkForUpdates(context)
+                                                if (info.hasUpdate) {
+                                                    activeModal = ClientModalState.UpdateAvailable(info)
+                                                } else {
+                                                    Toast.makeText(context, "You are on the latest version (${info.currentVersion})", Toast.LENGTH_SHORT).show()
+                                                }
+                                            } finally {
+                                                isCheckingUpdate = false
                                             }
                                         }
                                     }
@@ -1120,20 +1122,23 @@ fun ClientHomeScreen(
                         } else if (!isTestingGps) {
                             isTestingGps = true
                             scope.launch {
-                                val loc = LocationUtils.getCurrentLocation(context)
-                                val bat = LocationUtils.getBatteryInfo(context)
-                                isTestingGps = false
-                                activeModal = ClientModalState.TestGpsResult(
-                                    if (loc != null) {
-                                        "✅ Live GPS Fix Acquired!\n\n" +
-                                            "Coordinates: ${loc.latitude}, ${loc.longitude}\n" +
-                                            "Accuracy: ±${loc.accuracy.toInt()}m (${loc.provider})\n" +
-                                            "Battery: ${bat.percentage}%\n\n" +
-                                            "Map Link:\n${loc.mapsUrl}"
-                                    } else {
-                                        "⚠️ Could not acquire GPS fix.\nEnsure device Location / GPS is switched ON in quick settings."
-                                    }
-                                )
+                                try {
+                                    val loc = LocationUtils.getCurrentLocation(context)
+                                    val bat = LocationUtils.getBatteryInfo(context)
+                                    activeModal = ClientModalState.TestGpsResult(
+                                        if (loc != null) {
+                                            "✅ Live GPS Fix Acquired!\n\n" +
+                                                "Coordinates: ${loc.latitude}, ${loc.longitude}\n" +
+                                                "Accuracy: ±${loc.accuracy.toInt()}m (${loc.provider})\n" +
+                                                "Battery: ${bat.percentage}%\n\n" +
+                                                "Map Link:\n${loc.mapsUrl}"
+                                        } else {
+                                            "⚠️ Could not acquire GPS fix.\nEnsure device Location / GPS is switched ON in quick settings."
+                                        }
+                                    )
+                                } finally {
+                                    isTestingGps = false
+                                }
                             }
                         }
                     },

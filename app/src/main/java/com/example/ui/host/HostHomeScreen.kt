@@ -824,12 +824,15 @@ fun HostHomeScreen(
                                         if (!isCheckingUpdate) {
                                             isCheckingUpdate = true
                                             scope.launch {
-                                                val info = UpdateChecker.checkForUpdates(context)
-                                                isCheckingUpdate = false
-                                                if (info.hasUpdate) {
-                                                    activeModal = HostModalState.UpdateAvailable(info)
-                                                } else {
-                                                    Toast.makeText(context, "Up to date (${info.currentVersion})", Toast.LENGTH_SHORT).show()
+                                                try {
+                                                    val info = UpdateChecker.checkForUpdates(context)
+                                                    if (info.hasUpdate) {
+                                                        activeModal = HostModalState.UpdateAvailable(info)
+                                                    } else {
+                                                        Toast.makeText(context, "Up to date (${info.currentVersion})", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                } finally {
+                                                    isCheckingUpdate = false
                                                 }
                                             }
                                         }

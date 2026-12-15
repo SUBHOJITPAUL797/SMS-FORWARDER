@@ -255,92 +255,118 @@ class HostViewModel(
         }
     }
 
+    private data class PaginationState(
+        val displayLimit: Int = 25,
+        val isLoadingOlder: Boolean = false,
+        val hasMoreCloud: Boolean = true
+    )
+
     // Lazy Loading Pagination State - Messages
-    private val _displayLimit = MutableStateFlow(25)
-    val displayLimit: StateFlow<Int> = _displayLimit.asStateFlow()
+    private val _messagesPagination = MutableStateFlow(PaginationState())
 
-    private val _isLoadingOlderMessages = MutableStateFlow(false)
-    val isLoadingOlderMessages: StateFlow<Boolean> = _isLoadingOlderMessages.asStateFlow()
+    val displayLimit: StateFlow<Int> = _messagesPagination
+        .map { it.displayLimit }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 25)
 
-    private val _hasMoreCloudMessages = MutableStateFlow(true)
-    val hasMoreCloudMessages: StateFlow<Boolean> = _hasMoreCloudMessages.asStateFlow()
+    val isLoadingOlderMessages: StateFlow<Boolean> = _messagesPagination
+        .map { it.isLoadingOlder }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
-    val pagedMessages: StateFlow<List<SmsMessage>> = combine(filteredMessages, _displayLimit) { list, limit ->
-        list.take(limit)
+    val hasMoreCloudMessages: StateFlow<Boolean> = _messagesPagination
+        .map { it.hasMoreCloud }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+
+    val pagedMessages: StateFlow<List<SmsMessage>> = combine(filteredMessages, _messagesPagination) { list, pag ->
+        list.take(pag.displayLimit)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val totalMessagesCount: StateFlow<Int> = filteredMessages.map { it.size }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
-    val hasMoreMessages: StateFlow<Boolean> = combine(filteredMessages, _displayLimit, _hasMoreCloudMessages, _searchQuery) { list, limit, cloudMore, query ->
-        if (query.isNotBlank()) list.size > limit else (list.size > limit) || cloudMore
+    val hasMoreMessages: StateFlow<Boolean> = combine(filteredMessages, _messagesPagination, _searchQuery) { list, pag, query ->
+        if (query.isNotBlank()) list.size > pag.displayLimit else (list.size > pag.displayLimit) || pag.hasMoreCloud
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     fun loadMoreMessages() {
-        val currentLimit = _displayLimit.value
+        val current = _messagesPagination.value
         val cachedSize = filteredMessages.value.size
-        if (currentLimit < cachedSize) {
-            _displayLimit.value = currentLimit + 25
-        } else if (_hasMoreCloudMessages.value && !_isLoadingOlderMessages.value) {
+        if (current.displayLimit < cachedSize) {
+            _messagesPagination.update { it.copy(displayLimit = it.displayLimit + 25) }
+        } else if (current.hasMoreCloud && !current.isLoadingOlder) {
             viewModelScope.launch {
-                _isLoadingOlderMessages.value = true
-                val code = _hostCode.value
-                if (code.isNotEmpty()) {
-                    val res = smsRepository.loadOlderMessagesFromCloud(code, pageSize = 25)
-                    if (res.isSuccess) {
-                        val count = res.getOrDefault(0)
-                        if (count < 25) {
-                            _hasMoreCloudMessages.value = false
+                _messagesPagination.update { it.copy(isLoadingOlder = true) }
+                try {
+                    val code = _hostCode.value
+                    if (code.isNotEmpty()) {
+                        val res = smsRepository.loadOlderMessagesFromCloud(code, pageSize = 25)
+                        if (res.isSuccess) {
+                            val count = res.getOrDefault(0)
+                            _messagesPagination.update { state ->
+                                state.copy(
+                                    hasMoreCloud = if (count < 25) false else state.hasMoreCloud,
+                                    displayLimit = state.displayLimit + 25
+                                )
+                            }
                         }
-                        _displayLimit.value = currentLimit + 25
                     }
+                } finally {
+                    _messagesPagination.update { it.copy(isLoadingOlder = false) }
                 }
-                _isLoadingOlderMessages.value = false
             }
         }
     }
 
     // Lazy Loading Pagination State - Calls
-    private val _callsDisplayLimit = MutableStateFlow(25)
-    val callsDisplayLimit: StateFlow<Int> = _callsDisplayLimit.asStateFlow()
+    private val _callsPagination = MutableStateFlow(PaginationState())
 
-    private val _isLoadingOlderCalls = MutableStateFlow(false)
-    val isLoadingOlderCalls: StateFlow<Boolean> = _isLoadingOlderCalls.asStateFlow()
+    val callsDisplayLimit: StateFlow<Int> = _callsPagination
+        .map { it.displayLimit }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 25)
 
-    private val _hasMoreCloudCalls = MutableStateFlow(true)
-    val hasMoreCloudCalls: StateFlow<Boolean> = _hasMoreCloudCalls.asStateFlow()
+    val isLoadingOlderCalls: StateFlow<Boolean> = _callsPagination
+        .map { it.isLoadingOlder }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
-    val pagedCalls: StateFlow<List<CallRecord>> = combine(filteredCalls, _callsDisplayLimit) { list, limit ->
-        list.take(limit)
+    val hasMoreCloudCalls: StateFlow<Boolean> = _callsPagination
+        .map { it.hasMoreCloud }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+
+    val pagedCalls: StateFlow<List<CallRecord>> = combine(filteredCalls, _callsPagination) { list, pag ->
+        list.take(pag.displayLimit)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val totalCallsCount: StateFlow<Int> = filteredCalls.map { it.size }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
-    val hasMoreCalls: StateFlow<Boolean> = combine(filteredCalls, _callsDisplayLimit, _hasMoreCloudCalls, _searchQuery) { list, limit, cloudMore, query ->
-        if (query.isNotBlank()) list.size > limit else (list.size > limit) || cloudMore
+    val hasMoreCalls: StateFlow<Boolean> = combine(filteredCalls, _callsPagination, _searchQuery) { list, pag, query ->
+        if (query.isNotBlank()) list.size > pag.displayLimit else (list.size > pag.displayLimit) || pag.hasMoreCloud
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     fun loadMoreCalls() {
-        val currentLimit = _callsDisplayLimit.value
+        val current = _callsPagination.value
         val cachedSize = filteredCalls.value.size
-        if (currentLimit < cachedSize) {
-            _callsDisplayLimit.value = currentLimit + 25
-        } else if (_hasMoreCloudCalls.value && !_isLoadingOlderCalls.value) {
+        if (current.displayLimit < cachedSize) {
+            _callsPagination.update { it.copy(displayLimit = it.displayLimit + 25) }
+        } else if (current.hasMoreCloud && !current.isLoadingOlder) {
             viewModelScope.launch {
-                _isLoadingOlderCalls.value = true
-                val code = _hostCode.value
-                if (code.isNotEmpty()) {
-                    val res = callRepository.loadOlderCallsFromCloud(code, pageSize = 25)
-                    if (res.isSuccess) {
-                        val count = res.getOrDefault(0)
-                        if (count < 25) {
-                            _hasMoreCloudCalls.value = false
+                _callsPagination.update { it.copy(isLoadingOlder = true) }
+                try {
+                    val code = _hostCode.value
+                    if (code.isNotEmpty()) {
+                        val res = callRepository.loadOlderCallsFromCloud(code, pageSize = 25)
+                        if (res.isSuccess) {
+                            val count = res.getOrDefault(0)
+                            _callsPagination.update { state ->
+                                state.copy(
+                                    hasMoreCloud = if (count < 25) false else state.hasMoreCloud,
+                                    displayLimit = state.displayLimit + 25
+                                )
+                            }
                         }
-                        _callsDisplayLimit.value = currentLimit + 25
                     }
+                } finally {
+                    _callsPagination.update { it.copy(isLoadingOlder = false) }
                 }
-                _isLoadingOlderCalls.value = false
             }
         }
     }
@@ -518,17 +544,20 @@ class HostViewModel(
     fun refresh() {
         viewModelScope.launch {
             _isRefreshing.value = true
-            _hasMoreCloudMessages.value = true
-            _hasMoreCloudCalls.value = true
-            val code = _hostCode.value
-            if (code.isNotEmpty()) {
-                callRepository.startHostSync(code, force = true)
-                smsRepository.startHostSync(code, force = true)
-                callRepository.syncLatestCallsFromCloud(code, limit = 25)
-                smsRepository.syncLatestMessagesFromCloud(code, limit = 25)
+            _messagesPagination.update { it.copy(hasMoreCloud = true) }
+            _callsPagination.update { it.copy(hasMoreCloud = true) }
+            try {
+                val code = _hostCode.value
+                if (code.isNotEmpty()) {
+                    callRepository.startHostSync(code, force = true)
+                    smsRepository.startHostSync(code, force = true)
+                    callRepository.syncLatestCallsFromCloud(code, limit = 25)
+                    smsRepository.syncLatestMessagesFromCloud(code, limit = 25)
+                }
+                kotlinx.coroutines.delay(500)
+            } finally {
+                _isRefreshing.value = false
             }
-            kotlinx.coroutines.delay(500)
-            _isRefreshing.value = false
         }
     }
 
