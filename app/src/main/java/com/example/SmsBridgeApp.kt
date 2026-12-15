@@ -19,6 +19,8 @@ import com.example.data.repository.AuthRepository
 import com.example.data.repository.CallRepository
 import com.example.data.repository.PairingRepository
 import com.example.data.repository.SmsRepository
+import com.example.domain.model.UserRole
+import com.example.recording.ClientRecordingStreamResponder
 import com.example.recording.RecordingSignalingSource
 import com.example.service.SmsBridgeFcmService
 import com.example.service.SmsBridgeService
@@ -28,6 +30,11 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreSettings
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
 
 class SmsBridgeApp : Application() {
@@ -37,6 +44,8 @@ class SmsBridgeApp : Application() {
         lateinit var instance: SmsBridgeApp
             private set
     }
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     lateinit var database: AppDatabase
         private set
@@ -57,6 +66,8 @@ class SmsBridgeApp : Application() {
     lateinit var walkieTalkieRepository: WalkieTalkieRepository
         private set
     lateinit var recordingSignalingSource: RecordingSignalingSource
+        private set
+    lateinit var clientRecordingStreamResponder: ClientRecordingStreamResponder
         private set
 
     override fun onCreate() {
@@ -94,6 +105,29 @@ class SmsBridgeApp : Application() {
         callRepository = CallRepository(this, database, firestoreSource, authSource, preferencesRepository)
         walkieTalkieRepository = WalkieTalkieRepository(FirebaseFirestore.getInstance())
         recordingSignalingSource = RecordingSignalingSource(FirebaseFirestore.getInstance())
+        clientRecordingStreamResponder = ClientRecordingStreamResponder(
+            context = this,
+            signalingSource = recordingSignalingSource,
+            preferencesRepository = preferencesRepository,
+            scope = appScope
+        )
+
+        // Keep Client P2P call-recording responder active whenever app process is alive in Client mode
+        appScope.launch {
+            combine(
+                preferencesRepository.userRoleFlow,
+                preferencesRepository.linkedUidFlow
+            ) { role, linkedHostCode ->
+                role to (linkedHostCode?.trim()?.uppercase() ?: "")
+            }.collect { (role, hostCode) ->
+                if (role == UserRole.CLIENT && hostCode.isNotBlank()) {
+                    val clientUid = preferencesRepository.getOrCreateDeviceUid()
+                    clientRecordingStreamResponder.start(hostCode, clientUid)
+                } else {
+                    clientRecordingStreamResponder.stop()
+                }
+            }
+        }
 
         // 3. Create Notification Channels
         createNotificationChannels()

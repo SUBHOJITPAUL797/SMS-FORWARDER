@@ -119,8 +119,9 @@ data class RecordingStreamUiState(
     val durationMs: Long = 0L,
     val bufferedBytes: Long = 0L,
     val totalBytes: Long = 0L,
-    val currentChunkKb: Int = 16,
+    val currentChunkKb: Int = 12,
     val throughputKbps: Int = 0,
+    val statusDetail: String = "",
     val errorMessage: String? = null
 ) {
     val bufferedFraction: Float

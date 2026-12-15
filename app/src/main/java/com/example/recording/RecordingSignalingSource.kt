@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeout
+import kotlin.math.abs
 
 /**
  * Lightweight Firestore signaling source for P2P call recording streaming.
@@ -26,17 +27,19 @@ class RecordingSignalingSource(private val firestore: FirebaseFirestore) {
     companion object {
         private const val TAG = "RecordingSignaling"
         private const val COLLECTION = WalkieTalkieSignalingSource.COLLECTION_WT_SESSIONS
+        private const val MAX_REQUEST_AGE_MS = 10 * 60_000L // Tolerates cross-device clock skew
     }
 
     suspend fun createStreamRequest(session: RecordingStreamSession): Result<Unit> {
         return try {
-            withTimeout(6_000L) {
+            val normalizedSession = session.copy(hostCode = session.hostCode.trim().uppercase())
+            withTimeout(8_000L) {
                 firestore.collection(COLLECTION)
-                    .document(session.sessionId)
-                    .set(session.toMap(), SetOptions.merge())
+                    .document(normalizedSession.sessionId)
+                    .set(normalizedSession.toMap(), SetOptions.merge())
                     .await()
             }
-            Log.d(TAG, "Created P2P recording stream request ${session.sessionId} for call ${session.callId}")
+            Log.d(TAG, "Created P2P recording stream request ${normalizedSession.sessionId} for host=${normalizedSession.hostCode} call=${normalizedSession.callId}")
             Result.success(Unit)
         } catch (e: Exception) {
             Log.e(TAG, "Failed creating stream request", e)
@@ -50,27 +53,40 @@ class RecordingSignalingSource(private val firestore: FirebaseFirestore) {
         fileName: String,
         fileSizeBytes: Long,
         durationMs: Long,
-        mimeType: String
+        mimeType: String,
+        initialClientCandidates: List<WtIceCandidate> = emptyList()
     ): Result<Unit> {
         return try {
+            val payload = mutableMapOf<String, Any>(
+                "answer" to answerSdp,
+                "status" to RecordingStreamStatus.ACTIVE.key,
+                "fileName" to fileName,
+                "fileSizeBytes" to fileSizeBytes,
+                "durationMs" to durationMs,
+                "mimeType" to mimeType
+            )
+            if (initialClientCandidates.isNotEmpty()) {
+                payload["iceCandidatesClient"] = initialClientCandidates.map { it.toMap() }
+            }
             firestore.collection(COLLECTION)
                 .document(sessionId)
-                .set(
-                    mapOf(
-                        "answer" to answerSdp,
-                        "status" to RecordingStreamStatus.ACTIVE.key,
-                        "fileName" to fileName,
-                        "fileSizeBytes" to fileSizeBytes,
-                        "durationMs" to durationMs,
-                        "mimeType" to mimeType
-                    ),
-                    SetOptions.merge()
-                )
+                .set(payload, SetOptions.merge())
                 .await()
             Result.success(Unit)
         } catch (e: Exception) {
             Log.e(TAG, "Failed writing stream answer", e)
             Result.failure(e)
+        }
+    }
+
+    suspend fun getSessionOnce(sessionId: String): RecordingStreamSession? {
+        return try {
+            val snap = withTimeout(4_000L) {
+                firestore.collection(COLLECTION).document(sessionId).get().await()
+            }
+            snap.data?.let { RecordingStreamSession.fromMap(it) }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -160,18 +176,20 @@ class RecordingSignalingSource(private val firestore: FirebaseFirestore) {
     }
 
     /**
-     * Observes incoming P2P call recording stream requests on the Client phone.
+     * Observes ALL fresh incoming P2P call recording stream requests for a hostCode.
+     * Exact-client prioritization and multi-client fallback are handled in [ClientRecordingStreamResponder]
+     * so stale clientUids (e.g. after reinstall or with 2 connected clients) never cause silent timeouts.
      */
     fun observeIncomingStreamRequests(
-        hostCode: String,
-        clientUid: String
+        hostCode: String
     ): Flow<List<RecordingStreamSession>> = callbackFlow {
+        val normalizedHostCode = hostCode.trim().uppercase()
         val listener: ListenerRegistration = firestore.collection(COLLECTION)
-            .whereEqualTo("hostCode", hostCode)
+            .whereEqualTo("hostCode", normalizedHostCode)
             .whereEqualTo("status", RecordingStreamStatus.REQUESTED.key)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
-                    Log.e(TAG, "Error observing incoming stream requests for $hostCode", error)
+                    Log.e(TAG, "Error observing incoming stream requests for $normalizedHostCode", error)
                     trySend(emptyList())
                     return@addSnapshotListener
                 }
@@ -183,12 +201,9 @@ class RecordingSignalingSource(private val firestore: FirebaseFirestore) {
                         RecordingStreamSession.fromMap(data)
                     }
                     ?.filter { session ->
-                        val isFresh = (now - session.createdAt) < 90_000L
-                        val matchesClient = session.targetClientUid.isBlank() ||
-                            session.targetClientUid == "cellular_fallback" ||
-                            session.targetClientUid == clientUid
-                        isFresh && matchesClient
+                        abs(now - session.createdAt) < MAX_REQUEST_AGE_MS
                     }
+                    ?.sortedByDescending { it.createdAt }
                     ?: emptyList()
                 trySend(sessions)
             }

@@ -20,7 +20,6 @@ import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.SmsBridgeApp
-import com.example.recording.ClientRecordingStreamResponder
 import com.example.util.NetworkUtils
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,7 +61,6 @@ class SmsBridgeService : Service() {
     private var hostListenerJob: kotlinx.coroutines.Job? = null
     private var heartbeatJob: kotlinx.coroutines.Job? = null
     private var clientLinkObserverJob: kotlinx.coroutines.Job? = null
-    private var recordingStreamResponder: ClientRecordingStreamResponder? = null
     @Volatile
     private var isStopping: Boolean = false
 
@@ -107,8 +105,7 @@ class SmsBridgeService : Service() {
                     updateServiceNotification("SMS Bridge Host Active", "Listening for incoming forwarded SMS in real time")
                     clientLinkObserverJob?.cancel()
                     clientLinkObserverJob = null
-                    recordingStreamResponder?.stop()
-                    recordingStreamResponder = null
+                    app.clientRecordingStreamResponder.stop()
                     hostListenerJob?.cancel()
                     hostListenerJob = launch {
                         val hostCode = app.authRepository.getHostCode()
@@ -219,19 +216,12 @@ class SmsBridgeService : Service() {
                             heartbeatJob = null
                             clientLinkObserverJob?.cancel()
                             clientLinkObserverJob = null
-                            recordingStreamResponder?.stop()
-                            recordingStreamResponder = null
 
                             if (clientUid.isNotEmpty() && linkedHostCode.isNotEmpty()) {
-                                Log.i(TAG, "Client linked to host: $linkedHostCode. Starting heartbeat, P2P recording responder, and link monitor.")
+                                Log.i(TAG, "Client linked to host: $linkedHostCode. Ensuring heartbeat, P2P recording responder, and link monitor are active.")
 
-                                // 0. Start P2P Call Recording adaptive chunk streamer (zero DB audio storage)
-                                recordingStreamResponder = ClientRecordingStreamResponder(
-                                    context = this@SmsBridgeService,
-                                    signalingSource = app.recordingSignalingSource,
-                                    preferencesRepository = app.preferencesRepository,
-                                    scope = serviceScope
-                                ).also { it.start(linkedHostCode, clientUid) }
+                                // 0. Ensure shared P2P Call Recording responder is active (idempotent)
+                                app.clientRecordingStreamResponder.start(linkedHostCode, clientUid)
 
                                 // 1. Start 5-minute heartbeat to update lastSeenAt on the link doc
                                 heartbeatJob = launch {
@@ -280,8 +270,7 @@ class SmsBridgeService : Service() {
                                             heartbeatJob = null
                                             clientLinkObserverJob?.cancel()
                                             clientLinkObserverJob = null
-                                            recordingStreamResponder?.stop()
-                                            recordingStreamResponder = null
+                                            app.clientRecordingStreamResponder.stop()
                                             return@collect
                                         }
 
@@ -450,8 +439,6 @@ class SmsBridgeService : Service() {
             heartbeatJob = null
             clientLinkObserverJob?.cancel()
             clientLinkObserverJob = null
-            recordingStreamResponder?.stop()
-            recordingStreamResponder = null
 
             serviceScope.launch {
                 val app = applicationContext as? SmsBridgeApp
@@ -540,8 +527,6 @@ class SmsBridgeService : Service() {
         hostListenerJob?.cancel()
         heartbeatJob?.cancel()
         clientLinkObserverJob?.cancel()
-        recordingStreamResponder?.stop()
-        recordingStreamResponder = null
         unregisterCallLogObserver()
         unregisterNetworkCallback()
         wakeLock?.let {

@@ -38,7 +38,7 @@ class HostRecordingStreamPlayer(
     companion object {
         private const val TAG = "HostRecordingPlayer"
         private const val INITIAL_PREBUFFER_BYTES = 24 * 1024L // Start playback after just ~24 KB!
-        private const val CONNECT_TIMEOUT_MS = 18_000L
+        private const val CONNECT_TIMEOUT_MS = 25_000L
     }
 
     private val _state = MutableStateFlow(RecordingStreamUiState())
@@ -181,7 +181,8 @@ class HostRecordingStreamPlayer(
     private fun startStreamingCall(hostCode: String, myUid: String, call: CallRecord) {
         stop()
 
-        if (hostCode.isBlank()) {
+        val normalizedHostCode = hostCode.trim().uppercase()
+        if (normalizedHostCode.isBlank()) {
             _state.value = RecordingStreamUiState(
                 activeCallId = call.callId,
                 phase = RecordingPlaybackPhase.ERROR,
@@ -206,11 +207,13 @@ class HostRecordingStreamPlayer(
             phase = RecordingPlaybackPhase.CONNECTING,
             fileName = call.recordingFileName,
             durationMs = initialDurationMs,
-            totalBytes = call.recordingSizeBytes
+            totalBytes = call.recordingSizeBytes,
+            statusDetail = "Sending P2P signal to Client..."
         )
 
         val addedClientCandidates = Collections.synchronizedSet(mutableSetOf<String>())
         val answerApplied = AtomicBoolean(false)
+        val dataChannelOpened = AtomicBoolean(false)
         val requestDocCreated = AtomicBoolean(false)
         val pendingLocalIceCandidates = Collections.synchronizedList(mutableListOf<WtIceCandidate>())
 
@@ -242,10 +245,14 @@ class HostRecordingStreamPlayer(
 
                 override fun onDataChannelOpen() {
                     if (activeSessionId != sessionId) return
+                    dataChannelOpened.set(true)
                     connectTimeoutJob?.cancel()
                     _state.update {
                         if (it.phase == RecordingPlaybackPhase.CONNECTING) {
-                            it.copy(phase = RecordingPlaybackPhase.BUFFERING)
+                            it.copy(
+                                phase = RecordingPlaybackPhase.BUFFERING,
+                                statusDetail = "P2P tunnel open • Buffering audio chunks..."
+                            )
                         } else it
                     }
                 }
@@ -268,15 +275,21 @@ class HostRecordingStreamPlayer(
         )
         peer = newPeer
 
-        // Timeout if Client phone is offline or unreachable
+        // Timeout with stage-specific diagnosis (Signaling vs NAT/ICE tunnel)
         connectTimeoutJob = scope.launch(Dispatchers.IO) {
             delay(CONNECT_TIMEOUT_MS)
             if (activeSessionId == sessionId && _state.value.phase == RecordingPlaybackPhase.CONNECTING) {
-                failStream(
-                    sessionId,
-                    call.callId,
-                    "Client phone did not respond in time. Ensure Client has data active."
-                )
+                val diagnosticMsg = when {
+                    !requestDocCreated.get() ->
+                        "Could not reach signaling server. Check internet on this Host phone."
+                    !answerApplied.get() ->
+                        "Client phone did not answer. Open SMS Bridge on the Client phone and ensure both devices run the latest update."
+                    !dataChannelOpened.get() ->
+                        "Client found recording, but P2P tunnel timed out across mobile/Wi-Fi NAT. Tap retry to reconnect."
+                    else ->
+                        "P2P connection timed out. Tap retry."
+                }
+                failStream(sessionId, call.callId, diagnosticMsg)
             }
         }
 
@@ -291,7 +304,7 @@ class HostRecordingStreamPlayer(
                     }
                     val session = RecordingStreamSession(
                         sessionId = sessionId,
-                        hostCode = hostCode,
+                        hostCode = normalizedHostCode,
                         hostUid = myUid,
                         targetClientUid = call.clientUid,
                         callId = call.callId,
@@ -309,6 +322,11 @@ class HostRecordingStreamPlayer(
                         return@launch
                     }
                     requestDocCreated.set(true)
+                    _state.update {
+                        if (it.phase == RecordingPlaybackPhase.CONNECTING) {
+                            it.copy(statusDetail = "Waiting for Client phone to locate recording...")
+                        } else it
+                    }
 
                     // Flush any ICE candidates gathered while createStreamRequest was in-flight
                     val extraCandidates = synchronized(pendingLocalIceCandidates) {
@@ -335,6 +353,11 @@ class HostRecordingStreamPlayer(
                             }
 
                             if (!updated.answer.isNullOrBlank() && answerApplied.compareAndSet(false, true)) {
+                                _state.update {
+                                    if (it.phase == RecordingPlaybackPhase.CONNECTING) {
+                                        it.copy(statusDetail = "Client found file • Opening P2P tunnel...")
+                                    } else it
+                                }
                                 if (updated.fileSizeBytes > 0L) {
                                     ensureDataSourceInitialized(
                                         sessionId = sessionId,

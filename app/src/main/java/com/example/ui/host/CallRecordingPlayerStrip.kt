@@ -349,19 +349,18 @@ private fun ExpandedRecordingPlayer(
 
                     val subtitle = if (isError) {
                         streamState.errorMessage ?: "Ensure Client phone is online and folder is linked."
+                    } else if (streamState.phase == RecordingPlaybackPhase.CONNECTING && streamState.statusDetail.isNotBlank()) {
+                        streamState.statusDetail
                     } else {
                         val bufferedPct = (streamState.bufferedFraction * 100f).toInt().coerceIn(0, 100)
-                        val speedPart = if (streamState.throughputKbps > 0 && bufferedPct < 100) {
+                        if (streamState.throughputKbps > 0 && bufferedPct < 100) {
                             "${streamState.currentChunkKb}KB chunks • ${streamState.throughputKbps} KB/s"
                         } else if (bufferedPct >= 100) {
                             "100% streamed P2P • Zero DB"
+                        } else if (streamState.statusDetail.isNotBlank()) {
+                            streamState.statusDetail
                         } else {
                             "${streamState.currentChunkKb}KB adaptive chunks • Zero DB"
-                        }
-                        if (streamState.fileName.isNotBlank()) {
-                            "$speedPart"
-                        } else {
-                            speedPart
                         }
                     }
                     Text(

@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicLong
  * Client-side background responder for P2P call recording streaming.
  * Listens for Host stream requests via lightweight Firestore signaling and streams the matching
  * local audio file directly over a WebRTC DataChannel using Spotify-style adaptive chunk sizing
- * (16 KB initial fast-start -> ramps up to 32 KB / 64 KB when link is fast -> throttles on backpressure).
+ * (12 KB initial fast-start -> ramps up to 24 KB / 48 KB when link is fast -> throttles on backpressure).
  */
 class ClientRecordingStreamResponder(
     private val context: Context,
@@ -41,32 +41,63 @@ class ClientRecordingStreamResponder(
         private const val MAX_BUFFERED_PAUSE_BYTES = 384 * 1024L
     }
 
+    private val lifecycleLock = Any()
+    private var activeHostCode: String = ""
+    private var activeClientUid: String = ""
     private var listenerJob: Job? = null
     private var activeStreamJob: Job? = null
     private var activePeer: RecordingDataChannelPeer? = null
     private val handledSessions = Collections.synchronizedSet(mutableSetOf<String>())
 
+    /**
+     * Starts listening for P2P recording requests. Idempotent for the same (hostCode, clientUid)
+     * so calling from both SmsBridgeApp, ClientViewModel, and SmsBridgeService never creates duplicate listeners.
+     */
     fun start(hostCode: String, clientUid: String) {
-        stop()
-        if (hostCode.isBlank() || clientUid.isBlank()) return
+        val normalizedHost = hostCode.trim().uppercase()
+        val normalizedClient = clientUid.trim()
+        if (normalizedHost.isBlank() || normalizedClient.isBlank()) {
+            stop()
+            return
+        }
 
-        listenerJob = scope.launch(Dispatchers.IO) {
-            Log.i(TAG, "Started P2P Call Recording responder for host=$hostCode client=$clientUid")
-            signalingSource.observeIncomingStreamRequests(hostCode, clientUid).collect { requests ->
-                if (handledSessions.size > 200) {
-                    handledSessions.clear()
-                }
-                val next = requests.firstOrNull { handledSessions.add(it.sessionId) }
-                if (next != null) {
-                    launchStreamSession(next)
+        synchronized(lifecycleLock) {
+            if (listenerJob?.isActive == true &&
+                activeHostCode == normalizedHost &&
+                activeClientUid == normalizedClient
+            ) {
+                return
+            }
+            stopLocked()
+            activeHostCode = normalizedHost
+            activeClientUid = normalizedClient
+
+            listenerJob = scope.launch(Dispatchers.IO) {
+                Log.i(TAG, "Started P2P Call Recording responder for host=$normalizedHost client=$normalizedClient")
+                signalingSource.observeIncomingStreamRequests(normalizedHost).collect { requests ->
+                    if (handledSessions.size > 200) {
+                        handledSessions.clear()
+                    }
+                    val next = requests.firstOrNull { handledSessions.add(it.sessionId) }
+                    if (next != null) {
+                        handleIncomingRequest(next, normalizedClient)
+                    }
                 }
             }
         }
     }
 
     fun stop() {
+        synchronized(lifecycleLock) {
+            stopLocked()
+        }
+    }
+
+    private fun stopLocked() {
         listenerJob?.cancel()
         listenerJob = null
+        activeHostCode = ""
+        activeClientUid = ""
         teardownActiveStream()
     }
 
@@ -77,7 +108,30 @@ class ClientRecordingStreamResponder(
         activePeer = null
     }
 
-    private fun launchStreamSession(request: RecordingStreamSession) {
+    private fun handleIncomingRequest(request: RecordingStreamSession, myClientUid: String) {
+        val isExactTarget = request.targetClientUid.isBlank() ||
+            request.targetClientUid == "cellular_fallback" ||
+            request.targetClientUid == myClientUid
+
+        if (isExactTarget) {
+            launchStreamSession(request, isFallbackResponder = false)
+        } else {
+            // Multi-client / reinstalled-client fallback: give exact target 1.8s to claim first.
+            // If the original clientUid is offline or stale (e.g. "2 Clients Connected"), step in seamlessly!
+            scope.launch(Dispatchers.IO) {
+                delay(1_800L)
+                val latest = signalingSource.getSessionOnce(request.sessionId)
+                if (latest == null || latest.status != RecordingStreamStatus.REQUESTED) {
+                    Log.d(TAG, "Session ${request.sessionId} already claimed (${latest?.status}); fallback skipping.")
+                    return@launch
+                }
+                Log.i(TAG, "Original targetClientUid=${request.targetClientUid} did not claim ${request.sessionId}; stepping in as fallback client=$myClientUid")
+                launchStreamSession(latest, isFallbackResponder = true)
+            }
+        }
+    }
+
+    private fun launchStreamSession(request: RecordingStreamSession, isFallbackResponder: Boolean) {
         teardownActiveStream()
 
         activeStreamJob = scope.launch(Dispatchers.IO) {
@@ -105,8 +159,16 @@ class ClientRecordingStreamResponder(
                 )
 
                 if (recording == null) {
+                    if (isFallbackResponder) {
+                        // Wait slightly longer so any other paired client that DOES have the file can claim it first
+                        delay(2_200L)
+                        val recheck = signalingSource.getSessionOnce(sessionId)
+                        if (recheck == null || recheck.status != RecordingStreamStatus.REQUESTED) {
+                            return@launch
+                        }
+                    }
                     val hint = if (treeUri.isNullOrBlank()) {
-                        "No local recording found. Link your Call Recordings folder in Client → Smart Tools."
+                        "No local recording found. Link your Call Recordings folder on the Client phone (${CallRecordingLocator.getOemFolderHint()})."
                     } else {
                         "No recording file matched this call on the Client phone."
                     }
@@ -119,17 +181,21 @@ class ClientRecordingStreamResponder(
                 val closedByHost = AtomicBoolean(false)
                 val seekTargetOffset = AtomicLong(-1L)
                 val addedHostCandidates = Collections.synchronizedSet(mutableSetOf<String>())
+                val answerDocWritten = AtomicBoolean(false)
+                val pendingLocalIceCandidates = Collections.synchronizedList(mutableListOf<WtIceCandidate>())
 
                 peer = RecordingDataChannelPeer(
                     context = context,
                     isInitiator = false,
                     listener = object : RecordingDataChannelPeer.Listener {
                         override fun onLocalIceCandidate(sdpMid: String, sdpMLineIndex: Int, sdp: String) {
+                            val cand = WtIceCandidate(sdp = sdp, sdpMid = sdpMid, sdpMLineIndex = sdpMLineIndex)
+                            if (!answerDocWritten.get()) {
+                                pendingLocalIceCandidates.add(cand)
+                                return
+                            }
                             scope.launch(Dispatchers.IO) {
-                                signalingSource.addIceCandidateClient(
-                                    sessionId,
-                                    WtIceCandidate(sdp = sdp, sdpMid = sdpMid, sdpMLineIndex = sdpMLineIndex)
-                                )
+                                signalingSource.addIceCandidateClient(sessionId, cand)
                             }
                         }
 
@@ -213,14 +279,31 @@ class ClientRecordingStreamResponder(
                     offerSdp = offerSdp,
                     onSuccess = { answerSdp ->
                         scope.launch(Dispatchers.IO) {
+                            val initialCandidates = synchronized(pendingLocalIceCandidates) {
+                                val copy = pendingLocalIceCandidates.toList()
+                                pendingLocalIceCandidates.clear()
+                                copy
+                            }
                             signalingSource.writeAnswerAndMetadata(
                                 sessionId = sessionId,
                                 answerSdp = answerSdp,
                                 fileName = recording.fileName,
                                 fileSizeBytes = recording.sizeBytes,
                                 durationMs = recording.durationMs,
-                                mimeType = recording.mimeType
+                                mimeType = recording.mimeType,
+                                initialClientCandidates = initialCandidates
                             )
+                            answerDocWritten.set(true)
+
+                            val extraCandidates = synchronized(pendingLocalIceCandidates) {
+                                val copy = pendingLocalIceCandidates.toList()
+                                pendingLocalIceCandidates.clear()
+                                copy
+                            }
+                            extraCandidates.forEach { cand ->
+                                signalingSource.addIceCandidateClient(sessionId, cand)
+                            }
+
                             Log.i(TAG, "Answered P2P recording stream $sessionId (${recording.fileName}, ${recording.sizeBytes} bytes)")
                         }
                     },
@@ -298,7 +381,7 @@ class ClientRecordingStreamResponder(
                 peer.sendControlMessage(metaJson)
 
                 var currentOffset = 0L
-                var currentChunkSize = MIN_CHUNK_BYTES // Start fast with 16 KB chunks
+                var currentChunkSize = MIN_CHUNK_BYTES // Start fast with 12 KB chunks
                 var consecutiveFastSends = 0
                 var eofNotified = false
                 val scratch = ByteArray(MAX_CHUNK_BYTES)
@@ -309,7 +392,7 @@ class ClientRecordingStreamResponder(
                     if (requestedSeek >= 0L) {
                         currentOffset = requestedSeek.coerceAtMost(fileSize)
                         channel.position(currentOffset)
-                        // Drop chunk size briefly to 16 KB right after seek for ultra-low seek latency
+                        // Drop chunk size briefly to 12 KB right after seek for ultra-low seek latency
                         currentChunkSize = MIN_CHUNK_BYTES
                         consecutiveFastSends = 0
                         eofNotified = false
