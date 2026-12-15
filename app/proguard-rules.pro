@@ -17,3 +17,4 @@
 -keep class org.webrtc.** { *; }
 -dontwarn org.webrtc.**
 -keep class com.example.walkie.** { *; }
+-keep class com.example.recording.** { *; }
