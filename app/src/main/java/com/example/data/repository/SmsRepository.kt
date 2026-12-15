@@ -63,6 +63,14 @@ class SmsRepository(
         }
     )
 
+    private val recentFallbackSentCache = java.util.Collections.synchronizedMap(
+        object : java.util.LinkedHashMap<String, Long>(50, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean {
+                return size > 100
+            }
+        }
+    )
+
     private val smsDao = database.smsQueueDao()
     private val hostMessageDao = database.hostMessageDao()
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -81,7 +89,7 @@ class SmsRepository(
     ): Result<Unit> {
         val userRole = preferencesRepository.userRoleFlow.firstOrNull() ?: com.example.domain.model.UserRole.CLIENT
         if (userRole == com.example.domain.model.UserRole.HOST) {
-            // Check if this incoming SMS is an offline forwarded SMS from a client/sender device
+            // 1. Offline forwarded cellular SMS from a client device
             if (body.startsWith("[FWD:")) {
                 Log.i(TAG, "Host device received offline forwarded cellular SMS: $body")
                 val fwdRegex = Regex("^\\[FWD:([^\\]]+)\\]\\s*([\\s\\S]*)")
@@ -111,10 +119,67 @@ class SmsRepository(
                         clientDeviceName = clientDeviceName,
                         read = false
                     )
-                    firestoreSource.uploadSms(hostCode, fwdMessage)
+                    hostMessageDao.insert(HostMessageEntity.fromSmsMessage(hostCode, fwdMessage))
+                    if (com.example.util.NetworkUtils.shouldAttemptCloudImmediate(context)) {
+                        firestoreSource.uploadSmsFast(hostCode, fwdMessage)
+                    }
                 }
                 return Result.success(Unit)
             }
+
+            // 2. Offline forwarded cellular CALL ALERT from a client device
+            if (body.startsWith("[CALL ALERT]")) {
+                Log.i(TAG, "Host device received offline forwarded cellular CALL ALERT: $body")
+                val hostCode = preferencesRepository.getOrCreateHostCode()
+                val parsedCallType = when {
+                    body.contains("Missed call", ignoreCase = true) -> com.example.domain.model.CallType.MISSED
+                    body.contains("Incoming call", ignoreCase = true) -> com.example.domain.model.CallType.RINGING
+                    body.contains("Answered call", ignoreCase = true) -> com.example.domain.model.CallType.INCOMING
+                    body.contains("Declined call", ignoreCase = true) -> com.example.domain.model.CallType.REJECTED
+                    body.contains("Outgoing call", ignoreCase = true) -> com.example.domain.model.CallType.OUTGOING
+                    else -> com.example.domain.model.CallType.MISSED
+                }
+                val afterColon = body.substringAfter(":", "").trim()
+                val durationMatch = Regex("\\((\\d+)s\\)").find(afterColon)
+                val parsedDuration = durationMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                val cleanedCaller = afterColon
+                    .replace(Regex("\\s*\\(Ringing now\\)"), "")
+                    .replace(Regex("\\s*\\(\\d+s\\)"), "")
+                    .trim()
+                val numInParens = Regex("\\(([^)]+)\\)").find(cleanedCaller)?.groupValues?.getOrNull(1)?.trim()
+                val parsedPhone = numInParens ?: cleanedCaller.ifBlank { sender }
+                val parsedContact = if (numInParens != null) {
+                    cleanedCaller.substringBefore("(").trim()
+                } else ""
+
+                val callRecord = com.example.domain.model.CallRecord(
+                    callId = "cell_call_${messageId}",
+                    phoneNumber = parsedPhone,
+                    contactName = parsedContact,
+                    callType = parsedCallType,
+                    durationSeconds = parsedDuration,
+                    timestamp = receivedAt,
+                    uploadedAt = System.currentTimeMillis(),
+                    clientUid = "cellular_fallback",
+                    clientDeviceName = "Offline Cellular ($sender)",
+                    simSlot = 1,
+                    read = false
+                )
+
+                com.example.util.HostNotificationManager.showCallNotification(
+                    context = context,
+                    callRecord = callRecord,
+                    hostCode = hostCode
+                )
+                if (hostCode.isNotBlank()) {
+                    database.hostCallDao().insert(com.example.data.local.HostCallEntity.fromCallRecord(hostCode, callRecord))
+                    if (com.example.util.NetworkUtils.shouldAttemptCloudImmediate(context)) {
+                        firestoreSource.uploadCallFast(hostCode, callRecord)
+                    }
+                }
+                return Result.success(Unit)
+            }
+
             // For normal direct SMS on Host device, do not re-forward
             Log.d(TAG, "Host device received direct SMS, skipping forward.")
             return Result.success(Unit)
@@ -140,16 +205,16 @@ class SmsRepository(
             retryCount = 0
         )
 
-        // 1. Insert into local Room DB
+        // 1. Insert into local Room DB immediately
         smsDao.insert(entity)
 
-        // 2. Check REAL network connectivity (do not rely on Firestore offline cache when offline)
-        val isOnline = com.example.util.NetworkUtils.isOnline(context)
+        // 2. Check strictly validated internet + fast-fail circuit breaker
+        val canTryCloud = com.example.util.NetworkUtils.shouldAttemptCloudImmediate(context)
         val hostUid = preferencesRepository.linkedUidFlow.firstOrNull()
         val clientUid = preferencesRepository.getOrCreateDeviceUid()
         val clientDeviceName = "${Build.MANUFACTURER} ${Build.MODEL}"
 
-        if (isOnline && !hostUid.isNullOrEmpty()) {
+        if (canTryCloud && !hostUid.isNullOrEmpty()) {
             val message = SmsMessage(
                 messageId = messageId,
                 sender = sender,
@@ -160,23 +225,38 @@ class SmsRepository(
                 clientDeviceName = clientDeviceName,
                 read = false
             )
-            val uploadRes = firestoreSource.uploadSms(hostUid, message)
+            val uploadRes = firestoreSource.uploadSmsFast(hostUid, message, timeoutMs = 2_200L)
             if (uploadRes.isSuccess) {
                 smsDao.updateStatus(messageId, QueueStatus.UPLOADED.name)
-                Log.d(TAG, "SMS $messageId uploaded immediately to Firestore via active internet.")
+                Log.d(TAG, "SMS $messageId uploaded immediately to Firestore via validated internet.")
                 return Result.success(Unit)
             } else {
-                Log.w(TAG, "Immediate cloud upload failed for $messageId despite network. Falling back to cellular SMS...")
+                Log.w(TAG, "Cloud SMS upload failed/timed out for $messageId. Switching IMMEDIATELY to cellular SMS fallback.")
             }
         } else {
-            Log.i(TAG, "Device is OFFLINE or unlinked (isOnline=$isOnline, hasHost=${!hostUid.isNullOrEmpty()}). Executing Smart Hybrid Cellular SMS fallback immediately.")
+            Log.i(TAG, "Data offline/unvalidated or circuit open (canTryCloud=$canTryCloud, hasHost=${!hostUid.isNullOrEmpty()}). Executing 0ms instant cellular SMS fallback.")
         }
 
-        // 3. Smart Hybrid Fallback: Send via Cellular SMS (using Jio/Carrier 100 free SMS daily quota)
-        val sentFallback = trySendOfflineCellularFallback(sender, body)
-        Log.i(TAG, "Offline cellular fallback execution complete. Result: $sentFallback")
+        // 3. Instant Smart Fallback: Send via Cellular SMS immediately without delay (anti-loop protected)
+        val isBridgeControlSms = body.startsWith("[FWD:") || body.startsWith("[CALL ALERT]")
+        if (!isBridgeControlSms) {
+            val fallbackKey = "sms_$messageId"
+            val shouldSend = synchronized(recentFallbackSentCache) {
+                val lastFallback = recentFallbackSentCache[fallbackKey]
+                if (lastFallback == null || (System.currentTimeMillis() - lastFallback) > 15_000L) {
+                    recentFallbackSentCache[fallbackKey] = System.currentTimeMillis()
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldSend) {
+                val sentFallback = trySendOfflineCellularFallback(sender, body)
+                Log.i(TAG, "Instant cellular SMS fallback result for $messageId: $sentFallback")
+            }
+        }
 
-        // 4. Enqueue expedited WorkManager job to also sync to Cloud DB when internet reconnects
+        // 4. Enqueue expedited WorkManager job so Cloud DB syncs automatically once data returns
         enqueueUploadWorker(messageId)
         return Result.success(Unit)
     }
@@ -565,6 +645,6 @@ class SmsRepository(
     }
 
     suspend fun uploadPendingMessageDirect(hostUid: String, message: SmsMessage): Result<Unit> {
-        return firestoreSource.uploadSms(hostUid, message)
+        return firestoreSource.uploadSmsFast(hostUid, message, timeoutMs = 2_500L)
     }
 }

@@ -165,6 +165,7 @@ import com.example.domain.model.CallType
 import com.example.domain.model.ConnectedDevice
 import com.example.domain.model.SmsMessage
 import com.example.domain.model.UserRole
+import com.example.recording.RecordingStreamUiState
 import com.example.ui.components.PermissionConciergeSheet
 import com.example.ui.components.PermissionStatusBanner
 import com.example.ui.components.PermissionStepItem
@@ -261,6 +262,7 @@ fun HostHomeScreen(
     val isLoadingOlderCalls by viewModel.isLoadingOlderCalls.collectAsStateWithLifecycle()
     val unreadCallsCount by viewModel.unreadCallsCount.collectAsStateWithLifecycle()
     val hostPhoneNumber by viewModel.hostPhoneNumber.collectAsStateWithLifecycle()
+    val recordingStreamState by viewModel.recordingStreamState.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -511,6 +513,10 @@ fun HostHomeScreen(
             CallHistoryModalSheet(
                 targetCall = modal.call,
                 allCalls = rawCalls,
+                recordingStreamState = recordingStreamState,
+                onTogglePlayRecording = { viewModel.togglePlayCallRecording(it) },
+                onSeekRecording = { viewModel.seekCallRecording(it) },
+                onStopRecording = { viewModel.stopCallRecording() },
                 onCallBack = { number ->
                     try {
                         val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${number.trim()}")).apply {
@@ -985,10 +991,14 @@ fun HostHomeScreen(
                     searchQuery = searchQuery,
                     isCallSelectionMode = isCallSelectionMode,
                     selectedCallIds = selectedCallIds,
+                    recordingStreamState = recordingStreamState,
                     onSearchChange = { viewModel.onSearchQueryChanged(it) },
                     onRefresh = { viewModel.refresh() },
                     onLoadMore = { viewModel.loadMoreCalls() },
                     onMarkAllCallsRead = { viewModel.markAllCallsAsRead() },
+                    onTogglePlayRecording = { viewModel.togglePlayCallRecording(it) },
+                    onSeekRecording = { viewModel.seekCallRecording(it) },
+                    onStopRecording = { viewModel.stopCallRecording() },
                     onCallClick = { call ->
                         if (isCallSelectionMode) {
                             viewModel.toggleCallSelection(call.callId)
@@ -1613,10 +1623,14 @@ private fun HostCallsTab(
     searchQuery: String,
     isCallSelectionMode: Boolean,
     selectedCallIds: Set<String>,
+    recordingStreamState: RecordingStreamUiState,
     onSearchChange: (String) -> Unit,
     onRefresh: () -> Unit,
     onLoadMore: () -> Unit,
     onMarkAllCallsRead: () -> Unit,
+    onTogglePlayRecording: (CallRecord) -> Unit,
+    onSeekRecording: (Long) -> Unit,
+    onStopRecording: () -> Unit,
     onCallClick: (CallRecord) -> Unit,
     onCallLongClick: (CallRecord) -> Unit
 ) {
@@ -1726,6 +1740,10 @@ private fun HostCallsTab(
                         call = call,
                         isSelected = selectedCallIds.contains(call.callId),
                         isSelectionMode = isCallSelectionMode,
+                        recordingStreamState = recordingStreamState,
+                        onTogglePlayRecording = { onTogglePlayRecording(call) },
+                        onSeekRecording = onSeekRecording,
+                        onStopRecording = onStopRecording,
                         onClick = { onCallClick(call) },
                         onLongClick = { onCallLongClick(call) }
                     )
@@ -1762,6 +1780,10 @@ private fun HostCallCard(
     call: CallRecord,
     isSelected: Boolean,
     isSelectionMode: Boolean,
+    recordingStreamState: RecordingStreamUiState,
+    onTogglePlayRecording: () -> Unit,
+    onSeekRecording: (Long) -> Unit,
+    onStopRecording: () -> Unit,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -1792,75 +1814,96 @@ private fun HostCallCard(
                 onLongClick = onLongClick
             )
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(15.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+                .padding(15.dp)
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                if (isSelectionMode) {
-                    Checkbox(
-                        checked = isSelected,
-                        onCheckedChange = { onClick() },
-                        colors = CheckboxDefaults.colors(checkedColor = CyanTertiary, checkmarkColor = ObsidianBg)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .background(callBg, RoundedCornerShape(14.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(callIcon, contentDescription = null, tint = callColor, modifier = Modifier.size(22.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    if (isSelectionMode) {
+                        Checkbox(
+                            checked = isSelected,
+                            onCheckedChange = { onClick() },
+                            colors = CheckboxDefaults.colors(checkedColor = CyanTertiary, checkmarkColor = ObsidianBg)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .background(callBg, RoundedCornerShape(14.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(callIcon, contentDescription = null, tint = callColor, modifier = Modifier.size(22.dp))
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
                     }
-                    Spacer(modifier = Modifier.width(12.dp))
-                }
 
-                Column {
-                    Text(
-                        text = call.getDisplayName(),
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (call.contactName.isNotBlank() && !call.contactName.equals(call.phoneNumber, ignoreCase = true)) {
+                    Column {
                         Text(
-                            text = call.phoneNumber,
-                            fontSize = 12.sp,
-                            color = TextSecondary
+                            text = call.getDisplayName(),
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (call.contactName.isNotBlank() && !call.contactName.equals(call.phoneNumber, ignoreCase = true)) {
+                            Text(
+                                text = call.phoneNumber,
+                                fontSize = 12.sp,
+                                color = TextSecondary
+                            )
+                        }
+                        Text(
+                            text = "${call.callType.displayName} • ${call.formattedDuration()} • $formattedTime",
+                            fontSize = 11.5.sp,
+                            color = callColor,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
-                    Text(
-                        text = "${call.callType.displayName} • ${call.formattedDuration()} • $formattedTime",
-                        fontSize = 11.5.sp,
-                        color = callColor,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                }
+
+                IconButton(
+                    onClick = {
+                        try {
+                            val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${call.phoneNumber.trim()}")).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                            }
+                            context.startActivity(dialIntent)
+                        } catch (_: Exception) {}
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .background(EmeraldSurface, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Phone, contentDescription = "Call Back", tint = EmeraldBright, modifier = Modifier.size(18.dp))
+                    }
                 }
             }
 
-            IconButton(
-                onClick = {
-                    try {
-                        val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${call.phoneNumber.trim()}")).apply {
-                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                        }
-                        context.startActivity(dialIntent)
-                    } catch (_: Exception) {}
-                },
-                modifier = Modifier
-                    .size(38.dp)
-                    .background(EmeraldSurface, CircleShape)
-            ) {
-                Icon(Icons.Default.Phone, contentDescription = "Call Back", tint = EmeraldBright, modifier = Modifier.size(18.dp))
+            if (call.canStreamRecording() && !isSelectionMode) {
+                Spacer(modifier = Modifier.height(10.dp))
+                CallRecordingPlayerStrip(
+                    call = call,
+                    streamState = recordingStreamState,
+                    onTogglePlay = onTogglePlayRecording,
+                    onSeek = onSeekRecording,
+                    onStop = onStopRecording
+                )
             }
         }
     }
@@ -2564,6 +2607,10 @@ private fun MessageDetailModalSheet(
 private fun CallHistoryModalSheet(
     targetCall: CallRecord,
     allCalls: List<CallRecord>,
+    recordingStreamState: RecordingStreamUiState,
+    onTogglePlayRecording: (CallRecord) -> Unit,
+    onSeekRecording: (Long) -> Unit,
+    onStopRecording: () -> Unit,
     onCallBack: (String) -> Unit,
     onCopyNumber: (String) -> Unit,
     onDeleteSingle: (String) -> Unit,
@@ -2641,22 +2688,39 @@ private fun CallHistoryModalSheet(
                         .fillMaxWidth()
                         .padding(vertical = 4.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
                     ) {
-                        Column {
-                            Text(
-                                text = "${entry.callType.displayName} (${entry.formattedDuration()})",
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = TextPrimary
-                            )
-                            Text(text = timeStr, fontSize = 11.5.sp, color = TextSecondary)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(
+                                    text = "${entry.callType.displayName} (${entry.formattedDuration()})",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextPrimary
+                                )
+                                Text(text = timeStr, fontSize = 11.5.sp, color = TextSecondary)
+                            }
+                            IconButton(onClick = { onDeleteSingle(entry.callId) }) {
+                                Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = CrimsonError, modifier = Modifier.size(18.dp))
+                            }
                         }
-                        IconButton(onClick = { onDeleteSingle(entry.callId) }) {
-                            Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = CrimsonError, modifier = Modifier.size(18.dp))
+
+                        if (entry.canStreamRecording()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            CallRecordingPlayerStrip(
+                                call = entry,
+                                streamState = recordingStreamState,
+                                onTogglePlay = { onTogglePlayRecording(entry) },
+                                onSeek = onSeekRecording,
+                                onStop = onStopRecording
+                            )
                         }
                     }
                 }

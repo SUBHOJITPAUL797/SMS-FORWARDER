@@ -49,6 +49,7 @@ class UserPreferencesRepository(private val context: Context) {
         val KEY_REMOTE_LOCATION_ENABLED = booleanPreferencesKey("remote_location_enabled")
         val KEY_LOCATION_TRIGGER_KEYWORD = stringPreferencesKey("location_trigger_keyword")
         val KEY_LAST_HANDLED_LOCATION_REQ_AT = longPreferencesKey("last_handled_location_req_at")
+        val KEY_CALL_RECORDINGS_TREE_URI = stringPreferencesKey("call_recordings_tree_uri")
     }
 
     private val quotaMutex = Mutex()
@@ -224,6 +225,20 @@ class UserPreferencesRepository(private val context: Context) {
 
     val hostPhoneNumberFlow: Flow<String> = dataStore.data.map { preferences ->
         preferences[KEY_HOST_PHONE_NUMBER] ?: ""
+    }
+
+    val callRecordingsTreeUriFlow: Flow<String?> = dataStore.data.map { preferences ->
+        preferences[KEY_CALL_RECORDINGS_TREE_URI]?.ifBlank { null }
+    }
+
+    suspend fun setCallRecordingsTreeUri(uri: String?) {
+        dataStore.edit { preferences ->
+            if (uri.isNullOrBlank()) {
+                preferences.remove(KEY_CALL_RECORDINGS_TREE_URI)
+            } else {
+                preferences[KEY_CALL_RECORDINGS_TREE_URI] = uri.trim()
+            }
+        }
     }
 
     suspend fun setOfflineSmsFallbackEnabled(enabled: Boolean) {

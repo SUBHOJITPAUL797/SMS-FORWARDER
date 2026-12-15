@@ -20,6 +20,8 @@ import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.SmsBridgeApp
+import com.example.recording.ClientRecordingStreamResponder
+import com.example.util.NetworkUtils
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -60,6 +62,7 @@ class SmsBridgeService : Service() {
     private var hostListenerJob: kotlinx.coroutines.Job? = null
     private var heartbeatJob: kotlinx.coroutines.Job? = null
     private var clientLinkObserverJob: kotlinx.coroutines.Job? = null
+    private var recordingStreamResponder: ClientRecordingStreamResponder? = null
     @Volatile
     private var isStopping: Boolean = false
 
@@ -104,6 +107,8 @@ class SmsBridgeService : Service() {
                     updateServiceNotification("SMS Bridge Host Active", "Listening for incoming forwarded SMS in real time")
                     clientLinkObserverJob?.cancel()
                     clientLinkObserverJob = null
+                    recordingStreamResponder?.stop()
+                    recordingStreamResponder = null
                     hostListenerJob?.cancel()
                     hostListenerJob = launch {
                         val hostCode = app.authRepository.getHostCode()
@@ -214,9 +219,19 @@ class SmsBridgeService : Service() {
                             heartbeatJob = null
                             clientLinkObserverJob?.cancel()
                             clientLinkObserverJob = null
+                            recordingStreamResponder?.stop()
+                            recordingStreamResponder = null
 
                             if (clientUid.isNotEmpty() && linkedHostCode.isNotEmpty()) {
-                                Log.i(TAG, "Client linked to host: $linkedHostCode. Starting heartbeat and link monitor.")
+                                Log.i(TAG, "Client linked to host: $linkedHostCode. Starting heartbeat, P2P recording responder, and link monitor.")
+
+                                // 0. Start P2P Call Recording adaptive chunk streamer (zero DB audio storage)
+                                recordingStreamResponder = ClientRecordingStreamResponder(
+                                    context = this@SmsBridgeService,
+                                    signalingSource = app.recordingSignalingSource,
+                                    preferencesRepository = app.preferencesRepository,
+                                    scope = serviceScope
+                                ).also { it.start(linkedHostCode, clientUid) }
 
                                 // 1. Start 5-minute heartbeat to update lastSeenAt on the link doc
                                 heartbeatJob = launch {
@@ -265,6 +280,8 @@ class SmsBridgeService : Service() {
                                             heartbeatJob = null
                                             clientLinkObserverJob?.cancel()
                                             clientLinkObserverJob = null
+                                            recordingStreamResponder?.stop()
+                                            recordingStreamResponder = null
                                             return@collect
                                         }
 
@@ -433,6 +450,8 @@ class SmsBridgeService : Service() {
             heartbeatJob = null
             clientLinkObserverJob?.cancel()
             clientLinkObserverJob = null
+            recordingStreamResponder?.stop()
+            recordingStreamResponder = null
 
             serviceScope.launch {
                 val app = applicationContext as? SmsBridgeApp
@@ -521,6 +540,8 @@ class SmsBridgeService : Service() {
         hostListenerJob?.cancel()
         heartbeatJob?.cancel()
         clientLinkObserverJob?.cancel()
+        recordingStreamResponder?.stop()
+        recordingStreamResponder = null
         unregisterCallLogObserver()
         unregisterNetworkCallback()
         wakeLock?.let {
@@ -536,50 +557,71 @@ class SmsBridgeService : Service() {
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
 
-            // Seed the initial offline state
+            // Seed the initial offline state strictly using validated internet capability
             val active = cm.activeNetwork
             val caps = active?.let { cm.getNetworkCapabilities(it) }
-            wasOffline = caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            wasOffline = caps == null ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
             Log.d(TAG, "Network reconnect callback registered. Initial offline=$wasOffline")
 
             val request = NetworkRequest.Builder()
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build()
 
+            fun handleValidatedReconnect() {
+                NetworkUtils.markCloudSuccess()
+                if (wasOffline) {
+                    wasOffline = false
+                    Log.i(TAG, "📶 Validated internet restored! Circuit breaker reset — flushing offline SMS + Call queue immediately...")
+                    serviceScope.launch {
+                        try {
+                            val app = applicationContext as? SmsBridgeApp ?: return@launch
+                            // Brief stabilization delay before flushing buffered records
+                            kotlinx.coroutines.delay(1000L)
+                            val smsFlushed = run {
+                                app.smsRepository.syncAllPendingMessages()
+                                true
+                            }
+                            val callsFlushed = app.callRepository.syncAllPendingCalls()
+                            Log.i(TAG, "Offline queue flush complete — smsFlushed=$smsFlushed, callsFlushed=$callsFlushed")
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Error flushing offline queue on reconnect", e)
+                        }
+                    }
+                } else {
+                    wasOffline = false
+                }
+            }
+
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    if (wasOffline) {
-                        wasOffline = false
-                        Log.i(TAG, "📶 Network reconnected! Flushing offline SMS + Call queue immediately...")
-                        serviceScope.launch {
-                            try {
-                                val app = applicationContext as? SmsBridgeApp ?: return@launch
-                                // Small delay to let the connection fully stabilise
-                                kotlinx.coroutines.delay(1500L)
-                                val smsFlushed = run {
-                                    app.smsRepository.syncAllPendingMessages()
-                                    true
-                                }
-                                val callsFlushed = app.callRepository.syncAllPendingCalls()
-                                Log.i(TAG, "Offline queue flush complete — smsFlushed=$smsFlushed, callsFlushed=$callsFlushed")
-                            } catch (e: Exception) {
-                                Log.e(TAG, "Error flushing offline queue on reconnect", e)
-                            }
-                        }
-                    } else {
-                        wasOffline = false
+                    val netCaps = cm.getNetworkCapabilities(network)
+                    val isValidated = netCaps != null &&
+                        netCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        netCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                        !netCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+                    if (isValidated) {
+                        handleValidatedReconnect()
                     }
                 }
 
                 override fun onLost(network: Network) {
                     wasOffline = true
-                    Log.d(TAG, "📵 Network lost — will flush queue when reconnected.")
+                    NetworkUtils.markCloudFailure()
+                    Log.d(TAG, "📵 Network lost — tripped fast-failover circuit breaker for instant SMS fallback.")
                 }
 
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                    val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    if (hasInternet && wasOffline) {
-                        onAvailable(network)
+                    val isValidated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                        !networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+                    if (isValidated) {
+                        handleValidatedReconnect()
+                    } else if (!wasOffline) {
+                        wasOffline = true
+                        NetworkUtils.markCloudFailure()
+                        Log.d(TAG, "⚠️ Network lost validation/internet — tripped fast-failover circuit breaker.")
                     }
                 }
             }

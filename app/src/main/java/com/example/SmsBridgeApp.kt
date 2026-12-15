@@ -19,6 +19,7 @@ import com.example.data.repository.AuthRepository
 import com.example.data.repository.CallRepository
 import com.example.data.repository.PairingRepository
 import com.example.data.repository.SmsRepository
+import com.example.recording.RecordingSignalingSource
 import com.example.service.SmsBridgeFcmService
 import com.example.service.SmsBridgeService
 import com.example.walkie.repository.WalkieTalkieRepository
@@ -55,6 +56,8 @@ class SmsBridgeApp : Application() {
         private set
     lateinit var walkieTalkieRepository: WalkieTalkieRepository
         private set
+    lateinit var recordingSignalingSource: RecordingSignalingSource
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -90,6 +93,7 @@ class SmsBridgeApp : Application() {
         smsRepository = SmsRepository(this, database, firestoreSource, authSource, preferencesRepository)
         callRepository = CallRepository(this, database, firestoreSource, authSource, preferencesRepository)
         walkieTalkieRepository = WalkieTalkieRepository(FirebaseFirestore.getInstance())
+        recordingSignalingSource = RecordingSignalingSource(FirebaseFirestore.getInstance())
 
         // 3. Create Notification Channels
         createNotificationChannels()

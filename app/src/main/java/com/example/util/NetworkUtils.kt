@@ -7,12 +7,39 @@ import android.util.Log
 
 object NetworkUtils {
     private const val TAG = "NetworkUtils"
+    private const val CIRCUIT_OPEN_DURATION_MS = 15_000L
+
+    @Volatile
+    private var lastCloudFailureAtMs: Long = 0L
 
     /**
-     * Checks if the device has an active, validated internet connection.
-     * Uses NET_CAPABILITY_VALIDATED (Android system confirmed internet works) in addition to
-     * NET_CAPABILITY_INTERNET to avoid false-positives on captive portals or carrier redirects
-     * (common on Jio/Airtel in India when data balance is low or network is transitioning).
+     * Records a cloud upload timeout/failure so subsequent SMS/Call events fail over
+     * to cellular SMS in 0ms without waiting for another cloud timeout.
+     */
+    fun markCloudFailure() {
+        lastCloudFailureAtMs = System.currentTimeMillis()
+        runCatching { Log.w(TAG, "Cloud fast-fail circuit OPENED for ${CIRCUIT_OPEN_DURATION_MS}ms") }
+    }
+
+    /**
+     * Resets the cloud fast-fail circuit breaker once connectivity is validated or a write succeeds.
+     */
+    fun markCloudSuccess() {
+        if (lastCloudFailureAtMs != 0L) {
+            lastCloudFailureAtMs = 0L
+            runCatching { Log.i(TAG, "Cloud fast-fail circuit CLOSED (internet healthy)") }
+        }
+    }
+
+    fun isCloudCircuitOpen(): Boolean {
+        val lastFail = lastCloudFailureAtMs
+        if (lastFail == 0L) return false
+        return (System.currentTimeMillis() - lastFail) < CIRCUIT_OPEN_DURATION_MS
+    }
+
+    /**
+     * Strictly checks if the device has an active, Android-validated internet connection
+     * (rejects offline, airplane mode, captive portals, dead Wi-Fi routers, and exhausted data SIMs).
      */
     fun isOnline(context: Context): Boolean {
         return try {
@@ -22,17 +49,35 @@ object NetworkUtils {
             val capabilities = connectivityManager.getNetworkCapabilities(activeNetwork) ?: return false
 
             val hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            val notRestricted = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
             val isValidated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            // Robust check: when offline (data/wifi off), activeNetwork is null -> returns false immediately.
-            // When connected, requires hasInternet and either validated or not-restricted to prevent false
-            // negatives on Xiaomi/MIUI, custom ROMs, or private DNS setups.
-            val result = hasInternet && (isValidated || notRestricted)
-            Log.d(TAG, "isOnline check: hasInternet=$hasInternet, isValidated=$isValidated, notRestricted=$notRestricted => online=$result")
+            val isCaptivePortal = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+            val hasTransport = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+
+            val result = hasTransport && hasInternet && isValidated && !isCaptivePortal
+            Log.d(
+                TAG,
+                "isOnline check: transport=$hasTransport, hasInternet=$hasInternet, " +
+                    "isValidated=$isValidated, captive=$isCaptivePortal => online=$result"
+            )
             result
         } catch (e: Exception) {
             Log.e(TAG, "Failed to check network connectivity", e)
             false
         }
+    }
+
+    /**
+     * Returns true only when Android confirms validated internet AND the fast-fail circuit
+     * breaker has not recently observed a cloud stall/timeout.
+     */
+    fun shouldAttemptCloudImmediate(context: Context): Boolean {
+        if (!isOnline(context)) return false
+        if (isCloudCircuitOpen()) {
+            Log.i(TAG, "Cloud circuit breaker OPEN — bypassing cloud wait for instant cellular SMS failover")
+            return false
+        }
+        return true
     }
 }

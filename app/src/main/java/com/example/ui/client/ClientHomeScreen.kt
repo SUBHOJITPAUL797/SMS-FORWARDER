@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.LocationOn
@@ -168,9 +169,12 @@ import com.example.util.AutoStartPermissionHelper
 import com.example.util.LocationUtils
 import com.example.util.OtpExtractor
 import com.example.util.QrCodeUtils
+import com.example.recording.CallRecordingLocator
 import com.example.util.SimUtils
 import com.example.util.UpdateChecker
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -230,6 +234,7 @@ fun ClientHomeScreen(
     val isRemoteLocationEnabled by viewModel.isRemoteLocationEnabled.collectAsStateWithLifecycle()
     val locationTriggerKeyword by viewModel.locationTriggerKeyword.collectAsStateWithLifecycle()
     val isServiceRunning by viewModel.isServiceActive.collectAsStateWithLifecycle()
+    val callRecordingsTreeUri by viewModel.callRecordingsTreeUri.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(ClientNavTab.BRIDGE) }
     var hasInitializedService by rememberSaveable { mutableStateOf(false) }
@@ -308,6 +313,26 @@ fun ClientHomeScreen(
             activeModal = ClientModalState.HostQrScanner
         } else {
             Toast.makeText(context, "Camera permission needed to scan Host QR code", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // Play-compliant zero-permission SAF folder picker for local call recordings (P2P streaming)
+    val callRecordingFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {}
+            viewModel.setCallRecordingsTreeUri(uri.toString())
+            Toast.makeText(
+                context,
+                "Call recordings folder linked for P2P chunked streaming!",
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
@@ -1070,6 +1095,7 @@ fun ClientHomeScreen(
                     hasNotificationListenerAccess = hasNotificationListenerAccess,
                     isTestingGps = isTestingGps,
                     isAutoStartConfigured = isAutoStartConfigured,
+                    callRecordingsTreeUri = callRecordingsTreeUri,
                     onToggleOfflineFallback = { enabled ->
                         if (enabled && !hasSendSmsPermission) {
                             sendSmsPermissionLauncher.launch(Manifest.permission.SEND_SMS)
@@ -1097,6 +1123,11 @@ fun ClientHomeScreen(
                         } else {
                             viewModel.setCallForwardingEnabled(enabled)
                         }
+                    },
+                    onPickRecordingFolder = {
+                        callRecordingFolderLauncher.launch(
+                            CallRecordingLocator.getSuggestedOemInitialUri()
+                        )
                     },
                     onToggleRemoteLocation = { enabled ->
                         if (enabled && !hasLocationPermission) {
@@ -1843,12 +1874,14 @@ private fun ClientSmartToolsTab(
     hasNotificationListenerAccess: Boolean,
     isTestingGps: Boolean,
     isAutoStartConfigured: Boolean,
+    callRecordingsTreeUri: String?,
     onToggleOfflineFallback: (Boolean) -> Unit,
     onOpenNumberSheet: () -> Unit,
     onSelectSimSlot: (Int) -> Unit,
     onOpenQuotaSheet: () -> Unit,
     onSendTestFallbackSms: () -> Unit,
     onToggleCallForwarding: (Boolean) -> Unit,
+    onPickRecordingFolder: () -> Unit,
     onToggleRemoteLocation: (Boolean) -> Unit,
     onOpenLocationKeywordSheet: () -> Unit,
     onTestGpsFix: () -> Unit,
@@ -1856,6 +1889,12 @@ private fun ClientSmartToolsTab(
     onConfigureAutoStart: () -> Unit,
     onOpenPermissionSheet: () -> Unit
 ) {
+    var detectedRecordingCount by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(callRecordingsTreeUri) {
+        detectedRecordingCount = withContext(Dispatchers.IO) {
+            CallRecordingLocator.countAvailableRecordings(context, callRecordingsTreeUri)
+        }
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1891,13 +1930,13 @@ private fun ClientSmartToolsTab(
                         Spacer(modifier = Modifier.width(12.dp))
                         Column {
                             Text(
-                                text = "Offline Cellular SMS Fallback",
+                                text = "Instant Auto-Failover SMS Fallback",
                                 fontSize = 15.5.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = TextPrimary
                             )
                             Text(
-                                text = "Forwards via SIM card when internet is down",
+                                text = "Switches instantly (0ms offline / <2.2s if data stalls) for SMS & Calls",
                                 fontSize = 12.sp,
                                 color = TextSecondary
                             )
@@ -2152,6 +2191,67 @@ private fun ClientSmartToolsTab(
                             checkedTrackColor = CyanTertiary
                         )
                     )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                HorizontalDivider(color = ObsidianBorder)
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // P2P Call Recording Folder (Zero DB Audio Storage)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "P2P Call Recordings Folder",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimary
+                        )
+                        val folderStatusText = when {
+                            !callRecordingsTreeUri.isNullOrBlank() -> {
+                                val count = detectedRecordingCount ?: 0
+                                "Linked ✓ • $count audio file(s) ready for P2P chunked streaming"
+                            }
+                            (detectedRecordingCount ?: 0) > 0 -> {
+                                "${detectedRecordingCount} local recording(s) ready • Link system folder for OEM dialer recordings"
+                            }
+                            else -> {
+                                "${CallRecordingLocator.getOemFolderHint()} — streams P2P in chunks, never stored in DB"
+                            }
+                        }
+                        Text(
+                            text = folderStatusText,
+                            fontSize = 11.5.sp,
+                            color = if (!callRecordingsTreeUri.isNullOrBlank()) EmeraldBright else TextSecondary
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = onPickRecordingFolder,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (!callRecordingsTreeUri.isNullOrBlank()) EmeraldPrimary.copy(alpha = 0.6f) else CyanTertiary.copy(alpha = 0.6f)
+                        ),
+                        modifier = Modifier.testTag("link_call_recording_folder_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.FolderOpen,
+                            contentDescription = "Link Call Recordings Folder",
+                            tint = if (!callRecordingsTreeUri.isNullOrBlank()) EmeraldBright else CyanTertiary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = if (!callRecordingsTreeUri.isNullOrBlank()) "Change" else "Link Folder",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (!callRecordingsTreeUri.isNullOrBlank()) EmeraldBright else CyanTertiary
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(14.dp))

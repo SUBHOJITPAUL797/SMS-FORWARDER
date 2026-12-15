@@ -25,7 +25,13 @@ data class CallRecord(
     val clientUid: String = "",
     val clientDeviceName: String = "",
     val simSlot: Int = 1,
-    val read: Boolean = false
+    val read: Boolean = false,
+    // Lightweight metadata only — actual audio is NEVER uploaded to Firestore, streamed P2P on demand
+    val hasRecording: Boolean = false,
+    val recordingFileName: String = "",
+    val recordingSizeBytes: Long = 0L,
+    val recordingDurationMs: Long = 0L,
+    val recordingMimeType: String = ""
 ) {
     fun toMap(): Map<String, Any> = mapOf(
         "callId" to callId,
@@ -38,7 +44,12 @@ data class CallRecord(
         "clientUid" to clientUid,
         "clientDeviceName" to clientDeviceName,
         "simSlot" to simSlot,
-        "read" to read
+        "read" to read,
+        "hasRecording" to hasRecording,
+        "recordingFileName" to recordingFileName,
+        "recordingSizeBytes" to recordingSizeBytes,
+        "recordingDurationMs" to recordingDurationMs,
+        "recordingMimeType" to recordingMimeType
     )
 
     fun getDisplayName(): String {
@@ -60,6 +71,14 @@ data class CallRecord(
         }
     }
 
+    /**
+     * Whether this call record is eligible to show the inline P2P recording streamer.
+     */
+    fun canStreamRecording(): Boolean {
+        if (hasRecording) return true
+        return (callType == CallType.INCOMING || callType == CallType.OUTGOING) && durationSeconds > 0
+    }
+
     companion object {
         fun fromMap(map: Map<String, Any?>): CallRecord {
             return CallRecord(
@@ -73,7 +92,12 @@ data class CallRecord(
                 clientUid = map["clientUid"] as? String ?: "",
                 clientDeviceName = map["clientDeviceName"] as? String ?: "",
                 simSlot = (map["simSlot"] as? Number)?.toInt() ?: 1,
-                read = map["read"] as? Boolean ?: false
+                read = map["read"] as? Boolean ?: false,
+                hasRecording = map["hasRecording"] as? Boolean ?: false,
+                recordingFileName = map["recordingFileName"] as? String ?: "",
+                recordingSizeBytes = (map["recordingSizeBytes"] as? Number)?.toLong() ?: 0L,
+                recordingDurationMs = (map["recordingDurationMs"] as? Number)?.toLong() ?: 0L,
+                recordingMimeType = map["recordingMimeType"] as? String ?: ""
             )
         }
     }

@@ -106,10 +106,10 @@ class SmsReceiver : BroadcastReceiver() {
                         )
                         Log.i(TAG, "Sent cellular SMS location reply to $sender: success=${simSendRes.isSuccess}")
 
-                        // Also upload to Host feed if linked
+                        // Also upload to Host feed if linked and online (never stall offline BroadcastReceiver)
                         val hostUid = prefs.linkedUidFlow.firstOrNull()
                         val clientUid = prefs.getOrCreateDeviceUid()
-                        if (!hostUid.isNullOrEmpty() && smsRepo != null) {
+                        if (!hostUid.isNullOrEmpty() && smsRepo != null && com.example.util.NetworkUtils.shouldAttemptCloudImmediate(context)) {
                             val locMsg = com.example.domain.model.SmsMessage(
                                 messageId = "sms_loc_${System.currentTimeMillis()}",
                                 sender = "📍 SMS Location ($sender)",

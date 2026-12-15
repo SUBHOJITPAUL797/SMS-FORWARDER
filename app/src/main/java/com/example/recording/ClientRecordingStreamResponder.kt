@@ -1,0 +1,394 @@
+package com.example.recording
+
+import android.content.Context
+import android.util.Log
+import com.example.data.datastore.UserPreferencesRepository
+import com.example.walkie.model.WtIceCandidate
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import org.webrtc.PeerConnection
+import java.io.FileInputStream
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Client-side background responder for P2P call recording streaming.
+ * Listens for Host stream requests via lightweight Firestore signaling and streams the matching
+ * local audio file directly over a WebRTC DataChannel using Spotify-style adaptive chunk sizing
+ * (16 KB initial fast-start -> ramps up to 32 KB / 64 KB when link is fast -> throttles on backpressure).
+ */
+class ClientRecordingStreamResponder(
+    private val context: Context,
+    private val signalingSource: RecordingSignalingSource,
+    private val preferencesRepository: UserPreferencesRepository,
+    private val scope: CoroutineScope
+) {
+    companion object {
+        private const val TAG = "ClientRecordingStream"
+        // Keep max frame strictly under WebRTC SCTP 64 KB message ceiling (48 KB + 13 B header)
+        private const val MIN_CHUNK_BYTES = 12 * 1024       // 12 KB fast start / congested link
+        private const val MID_CHUNK_BYTES = 24 * 1024       // 24 KB steady state
+        private const val MAX_CHUNK_BYTES = 48 * 1024       // 48 KB high throughput (safe under 64 KB SCTP)
+        private const val LOW_WATERMARK_BYTES = 48 * 1024L
+        private const val HIGH_WATERMARK_BYTES = 192 * 1024L
+        private const val MAX_BUFFERED_PAUSE_BYTES = 384 * 1024L
+    }
+
+    private var listenerJob: Job? = null
+    private var activeStreamJob: Job? = null
+    private var activePeer: RecordingDataChannelPeer? = null
+    private val handledSessions = Collections.synchronizedSet(mutableSetOf<String>())
+
+    fun start(hostCode: String, clientUid: String) {
+        stop()
+        if (hostCode.isBlank() || clientUid.isBlank()) return
+
+        listenerJob = scope.launch(Dispatchers.IO) {
+            Log.i(TAG, "Started P2P Call Recording responder for host=$hostCode client=$clientUid")
+            signalingSource.observeIncomingStreamRequests(hostCode, clientUid).collect { requests ->
+                if (handledSessions.size > 200) {
+                    handledSessions.clear()
+                }
+                val next = requests.firstOrNull { handledSessions.add(it.sessionId) }
+                if (next != null) {
+                    launchStreamSession(next)
+                }
+            }
+        }
+    }
+
+    fun stop() {
+        listenerJob?.cancel()
+        listenerJob = null
+        teardownActiveStream()
+    }
+
+    private fun teardownActiveStream() {
+        activeStreamJob?.cancel()
+        activeStreamJob = null
+        activePeer?.dispose()
+        activePeer = null
+    }
+
+    private fun launchStreamSession(request: RecordingStreamSession) {
+        teardownActiveStream()
+
+        activeStreamJob = scope.launch(Dispatchers.IO) {
+            val sessionId = request.sessionId
+            var peer: RecordingDataChannelPeer? = null
+            var sessionObserverJob: Job? = null
+            var pumpJob: Job? = null
+
+            try {
+                val offerSdp = request.offer
+                if (offerSdp.isNullOrBlank()) {
+                    signalingSource.markError(sessionId, "Invalid P2P stream offer")
+                    return@launch
+                }
+
+                val treeUri = preferencesRepository.callRecordingsTreeUriFlow.firstOrNull()
+                val recording = CallRecordingLocator.findRecordingForCall(
+                    context = context,
+                    treeUriString = treeUri,
+                    callId = request.callId,
+                    phoneNumber = request.phoneNumber,
+                    contactName = request.contactName,
+                    callTimestampMs = request.callTimestamp,
+                    durationSeconds = request.callDurationSeconds
+                )
+
+                if (recording == null) {
+                    val hint = if (treeUri.isNullOrBlank()) {
+                        "No local recording found. Link your Call Recordings folder in Client → Smart Tools."
+                    } else {
+                        "No recording file matched this call on the Client phone."
+                    }
+                    Log.w(TAG, "Recording not found for call=${request.callId}: $hint")
+                    signalingSource.markError(sessionId, hint)
+                    return@launch
+                }
+
+                val paused = AtomicBoolean(false)
+                val closedByHost = AtomicBoolean(false)
+                val seekTargetOffset = AtomicLong(-1L)
+                val addedHostCandidates = Collections.synchronizedSet(mutableSetOf<String>())
+
+                peer = RecordingDataChannelPeer(
+                    context = context,
+                    isInitiator = false,
+                    listener = object : RecordingDataChannelPeer.Listener {
+                        override fun onLocalIceCandidate(sdpMid: String, sdpMLineIndex: Int, sdp: String) {
+                            scope.launch(Dispatchers.IO) {
+                                signalingSource.addIceCandidateClient(
+                                    sessionId,
+                                    WtIceCandidate(sdp = sdp, sdpMid = sdpMid, sdpMLineIndex = sdpMLineIndex)
+                                )
+                            }
+                        }
+
+                        override fun onIceStateChanged(state: PeerConnection.IceConnectionState) {
+                            if (state == PeerConnection.IceConnectionState.FAILED ||
+                                state == PeerConnection.IceConnectionState.CLOSED
+                            ) {
+                                closedByHost.set(true)
+                            }
+                        }
+
+                        override fun onDataChannelOpen() {
+                            val currentPeer = activePeer ?: return
+                            if (pumpJob?.isActive == true) return
+                            pumpJob = scope.launch(Dispatchers.IO) {
+                                streamFileAdaptively(
+                                    peer = currentPeer,
+                                    recording = recording,
+                                    paused = paused,
+                                    closedByHost = closedByHost,
+                                    seekTargetOffset = seekTargetOffset
+                                )
+                            }
+                        }
+
+                        override fun onDataChannelClosed() {
+                            closedByHost.set(true)
+                        }
+
+                        override fun onControlMessage(json: String) {
+                            try {
+                                val obj = JSONObject(json)
+                                when (obj.optString("cmd")) {
+                                    "SEEK" -> {
+                                        val offset = obj.optLong("offset", 0L).coerceAtLeast(0L)
+                                        Log.d(TAG, "Host requested P2P SEEK to byte $offset")
+                                        seekTargetOffset.set(offset)
+                                        paused.set(false)
+                                    }
+                                    "PAUSE" -> paused.set(true)
+                                    "RESUME" -> paused.set(false)
+                                    "CLOSE" -> closedByHost.set(true)
+                                }
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Malformed control JSON: $json", e)
+                            }
+                        }
+
+                        override fun onAudioChunkReceived(offset: Long, data: ByteArray) {
+                            // Client is sender only
+                        }
+                    }
+                )
+                activePeer = peer
+
+                // Apply any host ICE candidates already present on the request doc
+                request.iceCandidatesHost.forEach { cand ->
+                    val key = "${cand.sdpMid}|${cand.sdpMLineIndex}|${cand.sdp}"
+                    if (addedHostCandidates.add(key)) {
+                        peer.addRemoteIceCandidate(cand.sdpMid, cand.sdpMLineIndex, cand.sdp)
+                    }
+                }
+
+                // Observe session updates for trickle ICE candidates & remote stop
+                sessionObserverJob = scope.launch(Dispatchers.IO) {
+                    signalingSource.observeSession(sessionId).collect { updated ->
+                        if (updated == null || updated.status == RecordingStreamStatus.ENDED) {
+                            closedByHost.set(true)
+                            return@collect
+                        }
+                        updated.iceCandidatesHost.forEach { cand ->
+                            val key = "${cand.sdpMid}|${cand.sdpMLineIndex}|${cand.sdp}"
+                            if (addedHostCandidates.add(key)) {
+                                peer.addRemoteIceCandidate(cand.sdpMid, cand.sdpMLineIndex, cand.sdp)
+                            }
+                        }
+                    }
+                }
+
+                peer.setRemoteOfferAndCreateAnswer(
+                    offerSdp = offerSdp,
+                    onSuccess = { answerSdp ->
+                        scope.launch(Dispatchers.IO) {
+                            signalingSource.writeAnswerAndMetadata(
+                                sessionId = sessionId,
+                                answerSdp = answerSdp,
+                                fileName = recording.fileName,
+                                fileSizeBytes = recording.sizeBytes,
+                                durationMs = recording.durationMs,
+                                mimeType = recording.mimeType
+                            )
+                            Log.i(TAG, "Answered P2P recording stream $sessionId (${recording.fileName}, ${recording.sizeBytes} bytes)")
+                        }
+                    },
+                    onFailure = { err ->
+                        scope.launch(Dispatchers.IO) {
+                            signalingSource.markError(sessionId, "WebRTC answer failed: $err")
+                        }
+                        closedByHost.set(true)
+                    }
+                )
+
+                // Wait until stream finishes or times out (max 15 min per playback session)
+                val maxEnd = System.currentTimeMillis() + 15 * 60_000L
+                while (isActive && !closedByHost.get() && System.currentTimeMillis() < maxEnd) {
+                    delay(250L)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error handling P2P recording stream $sessionId", e)
+                signalingSource.markError(sessionId, e.message ?: "P2P stream failed")
+            } finally {
+                pumpJob?.cancel()
+                sessionObserverJob?.cancel()
+                peer?.dispose()
+                if (activePeer === peer) {
+                    activePeer = null
+                }
+                Log.d(TAG, "Cleaned up Client P2P recording stream $sessionId")
+            }
+        }
+    }
+
+    private suspend fun streamFileAdaptively(
+        peer: RecordingDataChannelPeer,
+        recording: LocalCallRecording,
+        paused: AtomicBoolean,
+        closedByHost: AtomicBoolean,
+        seekTargetOffset: AtomicLong
+    ) {
+        val pfd = CallRecordingLocator.openFileDescriptor(context, recording.uri)
+        if (pfd == null) {
+            peer.sendControlMessage(
+                JSONObject().put("evt", "ERROR").put("msg", "Could not open local recording file").toString()
+            )
+            closedByHost.set(true)
+            return
+        }
+
+        try {
+            FileInputStream(pfd.fileDescriptor).use { fis ->
+                val channel = fis.channel
+                val fileSize = try {
+                    channel.size().takeIf { it > 0L }
+                        ?: pfd.statSize.takeIf { it > 0L }
+                        ?: recording.sizeBytes
+                } catch (_: Exception) {
+                    pfd.statSize.takeIf { it > 0L } ?: recording.sizeBytes
+                }
+
+                if (fileSize <= 0L) {
+                    peer.sendControlMessage(
+                        JSONObject().put("evt", "ERROR").put("msg", "Recording file is empty or unreadable").toString()
+                    )
+                    closedByHost.set(true)
+                    return
+                }
+
+                // Send metadata header first so Host immediately initializes progressive MediaDataSource
+                val metaJson = JSONObject()
+                    .put("evt", "META")
+                    .put("size", fileSize)
+                    .put("durationMs", recording.durationMs)
+                    .put("mime", recording.mimeType)
+                    .put("name", recording.fileName)
+                    .toString()
+                peer.sendControlMessage(metaJson)
+
+                var currentOffset = 0L
+                var currentChunkSize = MIN_CHUNK_BYTES // Start fast with 16 KB chunks
+                var consecutiveFastSends = 0
+                var eofNotified = false
+                val scratch = ByteArray(MAX_CHUNK_BYTES)
+
+                while (!closedByHost.get() && peer.isChannelOpen()) {
+                    // 1. Honor instant SEEK requests from Host (MediaPlayer moov-atom or user scrub!)
+                    val requestedSeek = seekTargetOffset.getAndSet(-1L)
+                    if (requestedSeek >= 0L) {
+                        currentOffset = requestedSeek.coerceAtMost(fileSize)
+                        channel.position(currentOffset)
+                        // Drop chunk size briefly to 16 KB right after seek for ultra-low seek latency
+                        currentChunkSize = MIN_CHUNK_BYTES
+                        consecutiveFastSends = 0
+                        eofNotified = false
+                    }
+
+                    // 2. If paused, wait cleanly until resumed or seeked (saves data!)
+                    if (paused.get()) {
+                        delay(80L)
+                        continue
+                    }
+
+                    // 3. If we reached end of file, notify EOF and stay alive for any future user seeks
+                    if (currentOffset >= fileSize) {
+                        if (!eofNotified) {
+                            peer.sendControlMessage(JSONObject().put("evt", "EOF").toString())
+                            eofNotified = true
+                        }
+                        delay(120L)
+                        continue
+                    }
+
+                    // 4. Adaptive congestion control based on WebRTC DataChannel bufferedAmount
+                    val buffered = peer.bufferedAmount()
+                    if (buffered > MAX_BUFFERED_PAUSE_BYTES) {
+                        currentChunkSize = MIN_CHUNK_BYTES
+                        consecutiveFastSends = 0
+                        delay(30L)
+                        continue
+                    } else if (buffered > HIGH_WATERMARK_BYTES) {
+                        currentChunkSize = maxOf(MIN_CHUNK_BYTES, currentChunkSize / 2)
+                        consecutiveFastSends = 0
+                        delay(12L)
+                    } else if (buffered < LOW_WATERMARK_BYTES) {
+                        consecutiveFastSends++
+                        if (consecutiveFastSends >= 3 && currentChunkSize < MAX_CHUNK_BYTES) {
+                            currentChunkSize = when (currentChunkSize) {
+                                MIN_CHUNK_BYTES -> MID_CHUNK_BYTES
+                                else -> MAX_CHUNK_BYTES
+                            }
+                            consecutiveFastSends = 0
+                        }
+                    }
+
+                    // 5. Read next adaptive slice from local file channel
+                    val toRead = minOf(currentChunkSize.toLong(), fileSize - currentOffset).toInt()
+                    val buf = java.nio.ByteBuffer.wrap(scratch, 0, toRead)
+                    var totalRead = 0
+                    while (totalRead < toRead) {
+                        val n = channel.read(buf)
+                        if (n <= 0) break
+                        totalRead += n
+                    }
+
+                    if (totalRead <= 0) {
+                        if (!eofNotified) {
+                            peer.sendControlMessage(JSONObject().put("evt", "EOF").toString())
+                            eofNotified = true
+                        }
+                        delay(120L)
+                        continue
+                    }
+
+                    val sent = peer.sendAudioChunk(currentOffset, scratch, totalRead)
+                    if (!sent) {
+                        delay(25L)
+                        continue
+                    }
+                    currentOffset += totalRead
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error during adaptive P2P chunk streaming", e)
+            peer.sendControlMessage(
+                JSONObject().put("evt", "ERROR").put("msg", e.message ?: "Streaming error").toString()
+            )
+        } finally {
+            try {
+                pfd.close()
+            } catch (_: Exception) {}
+        }
+    }
+}

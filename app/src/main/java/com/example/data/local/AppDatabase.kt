@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
-
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
@@ -15,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         HostMessageEntity::class,
         HostCallEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -37,6 +36,16 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `host_calls` ADD COLUMN `hasRecording` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `host_calls` ADD COLUMN `recordingFileName` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `host_calls` ADD COLUMN `recordingSizeBytes` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `host_calls` ADD COLUMN `recordingDurationMs` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `host_calls` ADD COLUMN `recordingMimeType` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -44,7 +53,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "sms_bridge.db"
                 )
-                    .addMigrations(MIGRATION_3_4)
+                    .addMigrations(MIGRATION_3_4, MIGRATION_4_5)
                     .fallbackToDestructiveMigration()
                     .build()
                 INSTANCE = instance

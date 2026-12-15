@@ -9,6 +9,8 @@ import com.example.data.repository.SmsRepository
 import com.example.domain.model.CallRecord
 import com.example.domain.model.ConnectedDevice
 import com.example.domain.model.SmsMessage
+import com.example.recording.HostRecordingStreamPlayer
+import com.example.recording.RecordingStreamUiState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -45,6 +47,30 @@ class HostViewModel(
 
     private val _hostCode = MutableStateFlow("")
     val hostCode: StateFlow<String> = _hostCode.asStateFlow()
+
+    // ── P2P Adaptive Call Recording Player (Zero DB Audio Storage) ──
+    private val recordingStreamPlayer = HostRecordingStreamPlayer(
+        context = SmsBridgeApp.instance,
+        signalingSource = SmsBridgeApp.instance.recordingSignalingSource,
+        scope = viewModelScope
+    )
+    val recordingStreamState: StateFlow<RecordingStreamUiState> = recordingStreamPlayer.state
+
+    fun togglePlayCallRecording(call: CallRecord) {
+        viewModelScope.launch {
+            val code = _hostCode.value.ifBlank { authRepository.getHostCode() }
+            val myUid = SmsBridgeApp.instance.preferencesRepository.getOrCreateDeviceUid()
+            recordingStreamPlayer.togglePlayCall(code, myUid, call)
+        }
+    }
+
+    fun seekCallRecording(positionMs: Long) {
+        recordingStreamPlayer.seekTo(positionMs)
+    }
+
+    fun stopCallRecording() {
+        recordingStreamPlayer.stop()
+    }
 
     init {
         viewModelScope.launch {
@@ -562,6 +588,7 @@ class HostViewModel(
     }
 
     fun switchRole(onRoleReset: () -> Unit) {
+        recordingStreamPlayer.stop()
         onRoleReset()
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
@@ -575,6 +602,7 @@ class HostViewModel(
     }
 
     fun logout(onLoggedOut: () -> Unit) {
+        recordingStreamPlayer.stop()
         onLoggedOut()
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
@@ -585,6 +613,11 @@ class HostViewModel(
                 // Ignore
             }
         }
+    }
+
+    override fun onCleared() {
+        recordingStreamPlayer.stop()
+        super.onCleared()
     }
 
     /**

@@ -220,15 +220,15 @@ object SimUtils {
         val sim1Info = availableSims.find { it.slotIndex == 0 } ?: availableSims.firstOrNull()
         val sim2Info = availableSims.find { it.slotIndex == 1 }
 
-        return if (preferredSlot == 2 && sim2Info != null) {
+        return if ((preferredSlot == 1 || preferredSlot == 2) && sim2Info != null) {
             when {
                 sim2Count < sim2Limit -> SelectedSimResult(sim2Info, 1)
                 isRolloverEnabled && sim1Info != null && sim1Count < sim1Limit -> {
-                    Log.i(TAG, "SIM 2 quota exhausted ($sim2Count/$sim2Limit). Rolling over to SIM 1 ($sim1Count/$sim1Limit).")
+                    runCatching { Log.i(TAG, "SIM 2 quota exhausted ($sim2Count/$sim2Limit). Rolling over to SIM 1 ($sim1Count/$sim1Limit).") }
                     SelectedSimResult(sim1Info, 0)
                 }
                 else -> {
-                    Log.w(TAG, "Daily SMS quota exhausted on all SIMs ($sim1Count/$sim1Limit, $sim2Count/$sim2Limit).")
+                    runCatching { Log.w(TAG, "Daily SMS quota exhausted on all SIMs ($sim1Count/$sim1Limit, $sim2Count/$sim2Limit).") }
                     null
                 }
             }
@@ -236,11 +236,11 @@ object SimUtils {
             when {
                 sim1Info != null && sim1Count < sim1Limit -> SelectedSimResult(sim1Info, 0)
                 isRolloverEnabled && sim2Info != null && sim2Count < sim2Limit -> {
-                    Log.i(TAG, "SIM 1 quota exhausted ($sim1Count/$sim1Limit). Rolling over to SIM 2 ($sim2Count/$sim2Limit).")
+                    runCatching { Log.i(TAG, "SIM 1 quota exhausted ($sim1Count/$sim1Limit). Rolling over to SIM 2 ($sim2Count/$sim2Limit).") }
                     SelectedSimResult(sim2Info, 1)
                 }
                 else -> {
-                    Log.w(TAG, "Daily SMS quota exhausted on all SIMs ($sim1Count/$sim1Limit, $sim2Count/$sim2Limit).")
+                    runCatching { Log.w(TAG, "Daily SMS quota exhausted on all SIMs ($sim1Count/$sim1Limit, $sim2Count/$sim2Limit).") }
                     null
                 }
             }
@@ -264,7 +264,10 @@ object SimUtils {
                 "[CALL ALERT] 📞 Answered call with: $nameOrNum$dur"
             }
             CallType.REJECTED -> "[CALL ALERT] 🚫 Declined call from: $nameOrNum"
-            CallType.OUTGOING -> "[CALL ALERT] 📲 Outgoing call to: $nameOrNum"
+            CallType.OUTGOING -> {
+                val dur = if (durationSeconds > 0) " (${durationSeconds}s)" else ""
+                "[CALL ALERT] 📲 Outgoing call to: $nameOrNum$dur"
+            }
         }
     }
 }

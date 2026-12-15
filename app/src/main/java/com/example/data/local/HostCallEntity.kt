@@ -26,7 +26,12 @@ data class HostCallEntity(
     val clientUid: String,
     val clientDeviceName: String,
     val simSlot: Int,
-    val read: Boolean
+    val read: Boolean,
+    val hasRecording: Boolean = false,
+    val recordingFileName: String = "",
+    val recordingSizeBytes: Long = 0L,
+    val recordingDurationMs: Long = 0L,
+    val recordingMimeType: String = ""
 ) {
     fun toCallRecord(): CallRecord {
         return CallRecord(
@@ -40,7 +45,12 @@ data class HostCallEntity(
             clientUid = clientUid,
             clientDeviceName = clientDeviceName,
             simSlot = simSlot,
-            read = read
+            read = read,
+            hasRecording = hasRecording,
+            recordingFileName = recordingFileName,
+            recordingSizeBytes = recordingSizeBytes,
+            recordingDurationMs = recordingDurationMs,
+            recordingMimeType = recordingMimeType
         )
     }
 
@@ -58,7 +68,12 @@ data class HostCallEntity(
                 clientUid = call.clientUid,
                 clientDeviceName = call.clientDeviceName,
                 simSlot = call.simSlot,
-                read = call.read
+                read = call.read,
+                hasRecording = call.hasRecording,
+                recordingFileName = call.recordingFileName,
+                recordingSizeBytes = call.recordingSizeBytes,
+                recordingDurationMs = call.recordingDurationMs,
+                recordingMimeType = call.recordingMimeType
             )
         }
     }

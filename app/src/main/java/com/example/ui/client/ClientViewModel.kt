@@ -101,6 +101,16 @@ class ClientViewModel(
         }
     }
 
+    val callRecordingsTreeUri: StateFlow<String?> = SmsBridgeApp.instance.preferencesRepository
+        .callRecordingsTreeUriFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    fun setCallRecordingsTreeUri(uri: String?) {
+        viewModelScope.launch {
+            SmsBridgeApp.instance.preferencesRepository.setCallRecordingsTreeUri(uri)
+        }
+    }
+
     // --- Offline Cellular SMS Fallback StateFlows & Setters ---
 
     private val prefs = SmsBridgeApp.instance.preferencesRepository

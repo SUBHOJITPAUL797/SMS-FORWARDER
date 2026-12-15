@@ -55,6 +55,14 @@ class CallRepository(
         }
     )
 
+    private val recentCallFallbackCache = Collections.synchronizedMap(
+        object : LinkedHashMap<String, Long>(50, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean {
+                return size > 100
+            }
+        }
+    )
+
     private val callDao = database.callQueueDao()
     private val hostCallDao = database.hostCallDao()
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -106,16 +114,30 @@ class CallRepository(
             retryCount = 0
         )
 
-        // 1. Insert into local Room DB
+        // 1. Insert into local Room DB immediately
         callDao.insert(entity)
 
-        // 2. Check REAL network connectivity (do not rely on Firestore offline cache when offline)
-        val isOnline = com.example.util.NetworkUtils.isOnline(context)
+        // 2. Check strictly validated internet + fast-fail circuit breaker FIRST so offline fallback has 0ms I/O delay
+        val canTryCloud = com.example.util.NetworkUtils.shouldAttemptCloudImmediate(context)
         val hostUid = preferencesRepository.linkedUidFlow.firstOrNull()
         val clientUid = preferencesRepository.getOrCreateDeviceUid()
         val clientDeviceName = "${Build.MANUFACTURER} ${Build.MODEL}"
 
-        if (isOnline && !hostUid.isNullOrEmpty()) {
+        if (canTryCloud && !hostUid.isNullOrEmpty()) {
+            // Discover local call recording metadata only on cloud path (NEVER uploads audio bytes — P2P on demand)
+            val treeUri = preferencesRepository.callRecordingsTreeUriFlow.firstOrNull()
+            val matchedRecording = if ((callType == CallType.INCOMING || callType == CallType.OUTGOING) && durationSeconds > 0) {
+                com.example.recording.CallRecordingLocator.findRecordingForCall(
+                    context = context,
+                    treeUriString = treeUri,
+                    callId = callId,
+                    phoneNumber = phoneNumber,
+                    contactName = contactName,
+                    callTimestampMs = timestamp,
+                    durationSeconds = durationSeconds
+                )
+            } else null
+
             val record = CallRecord(
                 callId = callId,
                 phoneNumber = phoneNumber,
@@ -127,34 +149,67 @@ class CallRepository(
                 clientUid = clientUid,
                 clientDeviceName = clientDeviceName,
                 simSlot = simSlot,
-                read = false
+                read = false,
+                hasRecording = matchedRecording != null,
+                recordingFileName = matchedRecording?.fileName ?: "",
+                recordingSizeBytes = matchedRecording?.sizeBytes ?: 0L,
+                recordingDurationMs = matchedRecording?.durationMs ?: 0L,
+                recordingMimeType = matchedRecording?.mimeType ?: ""
             )
 
-            val uploadResult = firestoreSource.uploadCall(hostUid, record)
+            val uploadResult = firestoreSource.uploadCallFast(hostUid, record, timeoutMs = 2_200L)
             if (uploadResult.isSuccess) {
                 callDao.updateStatus(callId, QueueStatus.UPLOADED.name)
-                Log.i(TAG, "Call $callId ($callType) successfully uploaded to Host $hostUid via active internet")
+                Log.i(TAG, "Call $callId ($callType) uploaded immediately to Host $hostUid (hasRecording=${record.hasRecording})")
                 return Result.success(Unit)
             } else {
-                Log.w(TAG, "Immediate cloud upload failed for Call $callId despite active network. Falling back to cellular SMS...")
+                Log.w(TAG, "Cloud Call upload failed/timed out for $callId. Switching IMMEDIATELY to cellular SMS fallback.")
             }
         } else {
-            Log.i(TAG, "Device is OFFLINE or unlinked (isOnline=$isOnline, hasHost=${!hostUid.isNullOrEmpty()}). Executing Smart Hybrid Cellular SMS fallback for Call $callId ($callType)...")
+            Log.i(TAG, "Data offline/unvalidated or circuit open (canTryCloud=$canTryCloud, hasHost=${!hostUid.isNullOrEmpty()}). Executing 0ms instant cellular SMS fallback for Call $callId ($callType).")
         }
 
-        // 3. Smart Hybrid Fallback: Send via Cellular SMS (using SIM quota)
-        val sentFallback = trySendOfflineCellularCallFallback(
+        // 3. Instant Smart Fallback: Send via Cellular SMS immediately (deduplicated per call event)
+        val sentFallback = sendCallFallbackDeduplicated(
+            phoneNumber = phoneNumber,
+            contactName = contactName,
+            callType = callType,
+            durationSeconds = durationSeconds,
+            timestamp = timestamp
+        )
+        Log.i(TAG, "Instant cellular call fallback result for $callId: $sentFallback")
+
+        // 4. Enqueue expedited WorkManager job so Cloud DB syncs automatically once data returns
+        enqueueUploadWorker(callId)
+
+        return Result.success(Unit)
+    }
+
+    private suspend fun sendCallFallbackDeduplicated(
+        phoneNumber: String,
+        contactName: String,
+        callType: CallType,
+        durationSeconds: Int,
+        timestamp: Long
+    ): Boolean {
+        val cleanNum = phoneNumber.filter { it.isDigit() }.takeLast(8).ifEmpty { phoneNumber.trim() }
+        // Sliding 25s window per (number + callType) avoids bucket-boundary double SMS between PhoneCallReceiver & CallLogObserver
+        val fallbackKey = "${cleanNum}_${callType.name}"
+        val now = System.currentTimeMillis()
+        synchronized(recentCallFallbackCache) {
+            val prev = recentCallFallbackCache[fallbackKey]
+            if (prev != null && (now - prev) < 25_000L) {
+                Log.d(TAG, "Duplicate cellular call fallback skipped: $fallbackKey")
+                return false
+            }
+            recentCallFallbackCache[fallbackKey] = now
+        }
+        return trySendOfflineCellularCallFallback(
             phoneNumber = phoneNumber,
             contactName = contactName,
             callType = callType,
             durationSeconds = durationSeconds
         )
-        Log.i(TAG, "Offline cellular call fallback execution complete for $callId. Result: $sentFallback")
-
-        // 4. Enqueue expedited WorkManager job to also sync to Cloud DB when internet reconnects
-        enqueueUploadWorker(callId)
-
-        return Result.success(Unit)
     }
 
     /**
@@ -387,23 +442,44 @@ class CallRepository(
                 callDao.insertAll(pendingEntities)
             }
 
-            // Immediately batch-upload to Firestore if host is linked
+            // Immediately batch-upload to Firestore if host is linked (scan SAF folder ONCE per batch!)
+            val treeUri = preferencesRepository.callRecordingsTreeUriFlow.firstOrNull()
+            val recordingIndex = if (!hostUid.isNullOrEmpty() && pendingEntities.isNotEmpty()) {
+                com.example.recording.CallRecordingLocator.loadRecordingIndex(context, treeUri)
+            } else null
             if (!hostUid.isNullOrEmpty() && pendingEntities.isNotEmpty()) {
                 val chunks = pendingEntities.chunked(25)
                 for (chunk in chunks) {
                     for (entity in chunk) {
+                        val callType = CallType.fromString(entity.callType)
+                        val matchedRec = if (recordingIndex != null && (callType == CallType.INCOMING || callType == CallType.OUTGOING) && entity.durationSeconds > 0) {
+                            com.example.recording.CallRecordingLocator.findRecordingInIndex(
+                                context = context,
+                                index = recordingIndex,
+                                callId = entity.callId,
+                                phoneNumber = entity.phoneNumber,
+                                contactName = entity.contactName,
+                                callTimestampMs = entity.timestamp,
+                                durationSeconds = entity.durationSeconds
+                            )
+                        } else null
                         val record = CallRecord(
                             callId = entity.callId,
                             phoneNumber = entity.phoneNumber,
                             contactName = entity.contactName,
-                            callType = CallType.fromString(entity.callType),
+                            callType = callType,
                             durationSeconds = entity.durationSeconds,
                             timestamp = entity.timestamp,
                             uploadedAt = System.currentTimeMillis(),
                             clientUid = clientUid,
                             clientDeviceName = clientDeviceName,
                             simSlot = entity.simSlot,
-                            read = false
+                            read = false,
+                            hasRecording = matchedRec != null,
+                            recordingFileName = matchedRec?.fileName ?: "",
+                            recordingSizeBytes = matchedRec?.sizeBytes ?: 0L,
+                            recordingDurationMs = matchedRec?.durationMs ?: 0L,
+                            recordingMimeType = matchedRec?.mimeType ?: ""
                         )
                         val uploadRes = firestoreSource.uploadCall(hostUid, record)
                         if (uploadRes.isSuccess) {
@@ -496,6 +572,20 @@ class CallRepository(
                         )
                         callDao.insert(entity)
 
+                        val canTryCloud = com.example.util.NetworkUtils.shouldAttemptCloudImmediate(context)
+                        val matchedRec = if (canTryCloud && (callType == CallType.INCOMING || callType == CallType.OUTGOING) && duration > 0) {
+                            val treeUri = preferencesRepository.callRecordingsTreeUriFlow.firstOrNull()
+                            com.example.recording.CallRecordingLocator.findRecordingForCall(
+                                context = context,
+                                treeUriString = treeUri,
+                                callId = callId,
+                                phoneNumber = number,
+                                contactName = name,
+                                callTimestampMs = date,
+                                durationSeconds = duration
+                            )
+                        } else null
+
                         val record = CallRecord(
                             callId = callId,
                             phoneNumber = number,
@@ -507,12 +597,34 @@ class CallRepository(
                             clientUid = clientUid,
                             clientDeviceName = clientDeviceName,
                             simSlot = 1,
-                            read = false
+                            read = false,
+                            hasRecording = matchedRec != null,
+                            recordingFileName = matchedRec?.fileName ?: "",
+                            recordingSizeBytes = matchedRec?.sizeBytes ?: 0L,
+                            recordingDurationMs = matchedRec?.durationMs ?: 0L,
+                            recordingMimeType = matchedRec?.mimeType ?: ""
                         )
-                        val res = firestoreSource.uploadCall(hostUid, record)
-                        if (res.isSuccess) {
+
+                        val uploaded = if (canTryCloud) {
+                            firestoreSource.uploadCallFast(hostUid, record, timeoutMs = 2_200L).isSuccess
+                        } else {
+                            false
+                        }
+
+                        if (uploaded) {
                             callDao.updateStatus(callId, QueueStatus.UPLOADED.name)
                         } else {
+                            // If this call just happened within the last 2 minutes, failover to cellular SMS immediately!
+                            val isBrandNewCall = kotlin.math.abs(System.currentTimeMillis() - (date + duration * 1000L)) < 120_000L
+                            if (isBrandNewCall) {
+                                sendCallFallbackDeduplicated(
+                                    phoneNumber = number,
+                                    contactName = name,
+                                    callType = callType,
+                                    durationSeconds = duration,
+                                    timestamp = date
+                                )
+                            }
                             enqueueUploadWorker(callId)
                         }
                         count++
@@ -660,19 +772,37 @@ class CallRepository(
 
         val clientUid = preferencesRepository.getOrCreateDeviceUid()
         val clientDeviceName = "${Build.MANUFACTURER} ${Build.MODEL}"
+        val callType = CallType.fromString(item.callType)
+        val treeUri = preferencesRepository.callRecordingsTreeUriFlow.firstOrNull()
+        val matchedRec = if ((callType == CallType.INCOMING || callType == CallType.OUTGOING) && item.durationSeconds > 0) {
+            com.example.recording.CallRecordingLocator.findRecordingForCall(
+                context = context,
+                treeUriString = treeUri,
+                callId = item.callId,
+                phoneNumber = item.phoneNumber,
+                contactName = item.contactName,
+                callTimestampMs = item.timestamp,
+                durationSeconds = item.durationSeconds
+            )
+        } else null
 
         val record = CallRecord(
             callId = item.callId,
             phoneNumber = item.phoneNumber,
             contactName = item.contactName,
-            callType = CallType.fromString(item.callType),
+            callType = callType,
             durationSeconds = item.durationSeconds,
             timestamp = item.timestamp,
             uploadedAt = System.currentTimeMillis(),
             clientUid = clientUid,
             clientDeviceName = clientDeviceName,
             simSlot = item.simSlot,
-            read = false
+            read = false,
+            hasRecording = matchedRec != null,
+            recordingFileName = matchedRec?.fileName ?: "",
+            recordingSizeBytes = matchedRec?.sizeBytes ?: 0L,
+            recordingDurationMs = matchedRec?.durationMs ?: 0L,
+            recordingMimeType = matchedRec?.mimeType ?: ""
         )
 
         val res = firestoreSource.uploadCall(hostUid, record)

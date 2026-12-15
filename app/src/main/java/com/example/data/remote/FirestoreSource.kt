@@ -16,6 +16,7 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeout
 
 class FirestoreSource(private val firestore: FirebaseFirestore) {
 
@@ -426,9 +427,38 @@ class FirestoreSource(private val firestore: FirebaseFirestore) {
                 .document(message.messageId)
                 .set(message.toMap(), SetOptions.merge())
                 .await()
+            com.example.util.NetworkUtils.markCloudSuccess()
             Result.success(Unit)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to upload SMS to Firestore", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fast, strictly time-bounded cloud SMS upload used by real-time forwarding.
+     * Prevents Firestore offline persistence from hanging indefinitely when mobile data
+     * stalls or drops, allowing instant failover to cellular SMS.
+     */
+    suspend fun uploadSmsFast(
+        hostUid: String,
+        message: SmsMessage,
+        timeoutMs: Long = 2_200L
+    ): Result<Unit> {
+        return try {
+            withTimeout(timeoutMs) {
+                firestore.collection(COLLECTION_SMS)
+                    .document(hostUid)
+                    .collection("messages")
+                    .document(message.messageId)
+                    .set(message.toMap(), SetOptions.merge())
+                    .await()
+            }
+            com.example.util.NetworkUtils.markCloudSuccess()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            com.example.util.NetworkUtils.markCloudFailure()
+            Log.w(TAG, "Fast SMS cloud upload failed/timed out after ${timeoutMs}ms: ${e.message}")
             Result.failure(e)
         }
     }
@@ -621,9 +651,37 @@ class FirestoreSource(private val firestore: FirebaseFirestore) {
                 .document(call.callId)
                 .set(call.toMap(), SetOptions.merge())
                 .await()
+            com.example.util.NetworkUtils.markCloudSuccess()
             Result.success(Unit)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to upload Call to Firestore", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fast, strictly time-bounded cloud Call upload used by real-time call forwarding
+     * so broken/stalled data switches to cellular SMS within ~2.2 seconds.
+     */
+    suspend fun uploadCallFast(
+        hostUid: String,
+        call: CallRecord,
+        timeoutMs: Long = 2_200L
+    ): Result<Unit> {
+        return try {
+            withTimeout(timeoutMs) {
+                firestore.collection(COLLECTION_CALLS)
+                    .document(hostUid)
+                    .collection("calls")
+                    .document(call.callId)
+                    .set(call.toMap(), SetOptions.merge())
+                    .await()
+            }
+            com.example.util.NetworkUtils.markCloudSuccess()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            com.example.util.NetworkUtils.markCloudFailure()
+            Log.w(TAG, "Fast Call cloud upload failed/timed out after ${timeoutMs}ms: ${e.message}")
             Result.failure(e)
         }
     }
