@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -55,6 +56,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Call
@@ -115,6 +117,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -205,6 +209,7 @@ import java.util.Locale
 private enum class HostBottomNavTab(val label: String, val icon: ImageVector) {
     INBOX("Inbox", Icons.Default.Sms),
     CALLS("Calls", Icons.Default.Call),
+    ANALYTICS("Stats", Icons.Default.BarChart),
     DEVICES("Devices", Icons.Default.Devices),
     HUB("Control Hub", Icons.Default.Tune)
 }
@@ -248,6 +253,7 @@ fun HostHomeScreen(
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
     val isAutoStartConfigured by viewModel.isAutoStartConfigured.collectAsStateWithLifecycle()
     val isFloatingOtpEnabled by viewModel.isFloatingOtpEnabled.collectAsStateWithLifecycle()
+    val floatingOtpDurationSeconds by viewModel.floatingOtpDurationSeconds.collectAsStateWithLifecycle()
     val isSelectionMode by viewModel.isSelectionMode.collectAsStateWithLifecycle()
     val selectedMessageIds by viewModel.selectedMessageIds.collectAsStateWithLifecycle()
     val isCallSelectionMode by viewModel.isCallSelectionMode.collectAsStateWithLifecycle()
@@ -263,6 +269,8 @@ fun HostHomeScreen(
     val unreadCallsCount by viewModel.unreadCallsCount.collectAsStateWithLifecycle()
     val hostPhoneNumber by viewModel.hostPhoneNumber.collectAsStateWithLifecycle()
     val recordingStreamState by viewModel.recordingStreamState.collectAsStateWithLifecycle()
+    val analyticsRange by viewModel.analyticsRange.collectAsStateWithLifecycle()
+    val analyticsSnapshot by viewModel.analyticsSnapshot.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -882,6 +890,7 @@ fun HostHomeScreen(
                     val badgeCount = when (tab) {
                         HostBottomNavTab.INBOX -> unreadCount
                         HostBottomNavTab.CALLS -> unreadCallsCount
+                        HostBottomNavTab.ANALYTICS -> 0
                         HostBottomNavTab.DEVICES -> connectedDevices.count { it.active }
                         HostBottomNavTab.HUB -> 0
                     }
@@ -920,7 +929,10 @@ fun HostHomeScreen(
                         label = {
                             Text(
                                 text = tab.label,
-                                fontSize = 11.5.sp,
+                                fontSize = 10.5.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                                 fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium
                             )
                         },
@@ -1012,6 +1024,13 @@ fun HostHomeScreen(
                     }
                 )
 
+                HostBottomNavTab.ANALYTICS -> HostAnalyticsTab(
+                    snapshot = analyticsSnapshot,
+                    selectedRange = analyticsRange,
+                    onSelectRange = { viewModel.setAnalyticsRange(it) },
+                    onRefresh = { viewModel.refresh() }
+                )
+
                 HostBottomNavTab.DEVICES -> HostDevicesTab(
                     context = context,
                     hostCode = hostCode,
@@ -1045,6 +1064,7 @@ fun HostHomeScreen(
                     hostCode = hostCode,
                     hostPhoneNumber = hostPhoneNumber,
                     isFloatingOtpEnabled = isFloatingOtpEnabled,
+                    floatingOtpDurationSeconds = floatingOtpDurationSeconds,
                     hasOverlayPermission = hasOverlayPermission,
                     isAutoStartConfigured = isAutoStartConfigured,
                     permissionSteps = hostPermissionSteps,
@@ -1059,6 +1079,9 @@ fun HostHomeScreen(
                             viewModel.setFloatingOtpEnabled(enabled)
                         }
                     },
+                    onChangeFloatingOtpDuration = { seconds ->
+                        viewModel.setFloatingOtpDurationSeconds(seconds)
+                    },
                     onTestFloatingOtp = {
                         if (!FloatingOtpManager.canDrawOverlays(context)) {
                             FloatingOtpManager.openOverlaySettings(context)
@@ -1068,7 +1091,8 @@ fun HostHomeScreen(
                                 sender = "HDFC Bank",
                                 otp = "482910",
                                 formattedOtp = "482 910",
-                                timeString = "Live Preview · Now"
+                                timeString = "Live Preview · Now",
+                                durationSeconds = floatingOtpDurationSeconds
                             )
                         }
                     },
@@ -2175,11 +2199,13 @@ private fun HostControlHubTab(
     hostCode: String,
     hostPhoneNumber: String,
     isFloatingOtpEnabled: Boolean,
+    floatingOtpDurationSeconds: Int,
     hasOverlayPermission: Boolean,
     isAutoStartConfigured: Boolean,
     permissionSteps: List<PermissionStepItem>,
     onUpdateHostPhoneNumber: (String) -> Unit,
     onToggleFloatingOtp: (Boolean) -> Unit,
+    onChangeFloatingOtpDuration: (Int) -> Unit,
     onTestFloatingOtp: () -> Unit,
     onConfigureAutoStart: () -> Unit,
     onOpenPermissionSheet: () -> Unit
@@ -2250,15 +2276,114 @@ private fun HostControlHubTab(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
+                // User-configurable Floating OTP Stay Duration
+                var sliderDraft by remember(floatingOtpDurationSeconds) {
+                    mutableStateOf(floatingOtpDurationSeconds.toFloat())
+                }
+                val presetDurations = listOf(10, 15, 30, 45, 60)
+
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = ObsidianElevated,
+                    border = BorderStroke(1.dp, ObsidianBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Popup Stay Duration",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "${kotlin.math.round(sliderDraft).toInt()}s",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = EmeraldBright
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Stays visible even if you tap elsewhere — tap ✕ to close early",
+                            fontSize = 11.5.sp,
+                            color = TextSecondary
+                        )
+                        Slider(
+                            value = sliderDraft,
+                            onValueChange = { sliderDraft = it },
+                            onValueChangeFinished = {
+                                onChangeFloatingOtpDuration(kotlin.math.round(sliderDraft).toInt())
+                            },
+                            valueRange = FloatingOtpManager.MIN_DURATION_SECONDS.toFloat()..FloatingOtpManager.MAX_DURATION_SECONDS.toFloat(),
+                            colors = SliderDefaults.colors(
+                                thumbColor = EmeraldBright,
+                                activeTrackColor = EmeraldPrimary,
+                                inactiveTrackColor = ObsidianBorder
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("floating_otp_duration_slider")
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            presetDurations.forEach { preset ->
+                                val selected = floatingOtpDurationSeconds == preset
+                                Surface(
+                                    onClick = {
+                                        sliderDraft = preset.toFloat()
+                                        onChangeFloatingOtpDuration(preset)
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (selected) EmeraldSurface else ObsidianCard,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) EmeraldPrimary else ObsidianBorder
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("floating_otp_preset_${preset}s")
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = "${preset}s",
+                                            fontSize = 12.sp,
+                                            fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
+                                            color = if (selected) EmeraldBright else TextSecondary,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
                 Button(
                     onClick = onTestFloatingOtp,
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = ObsidianElevated, contentColor = EmeraldBright),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("preview_floating_otp_button")
                 ) {
                     Icon(Icons.Default.Bolt, null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Preview Floating OTP Popup", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text("Preview Floating OTP (${floatingOtpDurationSeconds}s)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 }
             }
         }

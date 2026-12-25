@@ -11,6 +11,12 @@ import com.example.domain.model.ConnectedDevice
 import com.example.domain.model.SmsMessage
 import com.example.recording.HostRecordingStreamPlayer
 import com.example.recording.RecordingStreamUiState
+import com.example.analytics.AnalyticsTimeRange
+import com.example.analytics.SmsAnalyticsEngine
+import com.example.analytics.SmsAnalyticsSnapshot
+import com.example.util.HostNotificationManager
+import com.example.util.OtpExtractor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -19,6 +25,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -160,19 +167,21 @@ class HostViewModel(
             }
         }
         .map { list ->
-            // Smart Deduplication: deduplicate by messageId or by (sender + body + 5s window)
+            // Sliding-window deduplication (eliminates 5s bucket-boundary duplicates across cloud + cellular fallback)
             val seenIds = mutableSetOf<String>()
-            val seenContents = mutableSetOf<String>()
+            val seenContentTimes = mutableMapOf<String, MutableList<Long>>()
             val deduplicated = mutableListOf<SmsMessage>()
             for (msg in list) {
-                val timeBucket = msg.receivedAt / 5_000L
-                val cleanSender = msg.sender.filter { it.isDigit() }.takeLast(8).ifEmpty { msg.sender.trim() }
-                val contentKey = "$cleanSender|${msg.body.trim()}|$timeBucket"
-                val idKey = msg.messageId
-
-                if (!seenIds.contains(idKey) && !seenContents.contains(contentKey)) {
-                    seenIds.add(idKey)
-                    seenContents.add(contentKey)
+                if (!seenIds.add(msg.messageId)) continue
+                val otp = runCatching {
+                    val res = OtpExtractor.extractOtp(msg.body)
+                    if (res.isOtp) res.otp else ""
+                }.getOrDefault("")
+                val contentKey = HostNotificationManager.buildSmsContentKey(msg.sender, msg.body, otp)
+                val timestamps = seenContentTimes.getOrPut(contentKey) { mutableListOf() }
+                val isDuplicateWindow = timestamps.any { kotlin.math.abs(it - msg.receivedAt) < 120_000L }
+                if (!isDuplicateWindow) {
+                    timestamps.add(msg.receivedAt)
                     deduplicated.add(msg)
                 }
             }
@@ -189,25 +198,48 @@ class HostViewModel(
             }
         }
         .map { list ->
-            // Smart Deduplication: deduplicate by callId or by (phone + type + 5s window)
+            // Sliding-window deduplication (eliminates 5s bucket-boundary duplicates across PhoneCallReceiver/CallLog/[CALL ALERT])
             val seenIds = mutableSetOf<String>()
-            val seenContents = mutableSetOf<String>()
+            val seenCallTimes = mutableMapOf<String, MutableList<Long>>()
             val deduplicated = mutableListOf<CallRecord>()
             for (call in list) {
-                val timeBucket = call.timestamp / 5_000L
-                val cleanNum = call.phoneNumber.filter { it.isDigit() }.takeLast(8).ifEmpty { call.phoneNumber.trim() }
-                val contentKey = "$cleanNum|${call.callType.name}|$timeBucket"
-                val idKey = call.callId
-
-                if (!seenIds.contains(idKey) && !seenContents.contains(contentKey)) {
-                    seenIds.add(idKey)
-                    seenContents.add(contentKey)
+                if (!seenIds.add(call.callId)) continue
+                val contentKey = HostNotificationManager.buildCallContentKey(call.phoneNumber, call.callType)
+                val timestamps = seenCallTimes.getOrPut(contentKey) { mutableListOf() }
+                val isDuplicateWindow = timestamps.any { kotlin.math.abs(it - call.timestamp) < 15_000L }
+                if (!isDuplicateWindow) {
+                    timestamps.add(call.timestamp)
                     deduplicated.add(call)
                 }
             }
             deduplicated
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _analyticsRange = MutableStateFlow(AnalyticsTimeRange.DAYS_7)
+    val analyticsRange: StateFlow<AnalyticsTimeRange> = _analyticsRange.asStateFlow()
+
+    fun setAnalyticsRange(range: AnalyticsTimeRange) {
+        _analyticsRange.value = range
+    }
+
+    val analyticsSnapshot: StateFlow<SmsAnalyticsSnapshot> = combine(
+        rawMessages,
+        rawCalls,
+        _analyticsRange
+    ) { messages, calls, range ->
+        SmsAnalyticsEngine.computeFromHostMessages(
+            messages = messages,
+            calls = calls,
+            range = range
+        )
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            SmsAnalyticsSnapshot.empty(AnalyticsTimeRange.DAYS_7)
+        )
 
     val isLiveConnected: StateFlow<Boolean> = connectedDevices
         .map { devices -> devices.any { it.active } }
@@ -278,6 +310,20 @@ class HostViewModel(
     fun setFloatingOtpEnabled(enabled: Boolean) {
         viewModelScope.launch {
             com.example.SmsBridgeApp.instance.preferencesRepository.setFloatingOtpEnabled(enabled)
+        }
+    }
+
+    val floatingOtpDurationSeconds: StateFlow<Int> = com.example.SmsBridgeApp.instance.preferencesRepository
+        .floatingOtpDurationSecondsFlow
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            com.example.data.datastore.UserPreferencesRepository.DEFAULT_FLOATING_OTP_DURATION_SECONDS
+        )
+
+    fun setFloatingOtpDurationSeconds(seconds: Int) {
+        viewModelScope.launch {
+            com.example.SmsBridgeApp.instance.preferencesRepository.setFloatingOtpDurationSeconds(seconds)
         }
     }
 

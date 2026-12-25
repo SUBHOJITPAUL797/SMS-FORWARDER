@@ -85,15 +85,17 @@ class CallRepository(
         timestamp: Long,
         simSlot: Int
     ): Result<Unit> {
-        val dedupKey = "${phoneNumber.trim()}|${callType.name}|${timestamp / 4_000L}"
+        val normalizedCaller = phoneNumber.filter { it.isDigit() }.takeLast(8).ifEmpty { phoneNumber.trim() }
+        val dedupKey = "$normalizedCaller|${callType.name}"
         val now = System.currentTimeMillis()
-        val lastSeen = recentCallCache[dedupKey]
-
-        if (lastSeen != null && (now - lastSeen) < 4_000L) {
-            Log.d(TAG, "Duplicate call event ignored by dedup cache: $dedupKey")
-            return Result.success(Unit)
+        synchronized(recentCallCache) {
+            val lastSeen = recentCallCache[dedupKey]
+            if (lastSeen != null && (now - lastSeen) < 8_000L) {
+                Log.d(TAG, "Duplicate call event ignored by sliding dedup cache: $dedupKey")
+                return Result.success(Unit)
+            }
+            recentCallCache[dedupKey] = now
         }
-        recentCallCache[dedupKey] = now
 
         // Check if Call Forwarding is enabled by user
         val isEnabled = preferencesRepository.isCallForwardingEnabledFlow.firstOrNull() ?: true
@@ -124,20 +126,7 @@ class CallRepository(
         val clientDeviceName = "${Build.MANUFACTURER} ${Build.MODEL}"
 
         if (canTryCloud && !hostUid.isNullOrEmpty()) {
-            // Discover local call recording metadata only on cloud path (NEVER uploads audio bytes — P2P on demand)
-            val treeUri = preferencesRepository.callRecordingsTreeUriFlow.firstOrNull()
-            val matchedRecording = if ((callType == CallType.INCOMING || callType == CallType.OUTGOING) && durationSeconds > 0) {
-                com.example.recording.CallRecordingLocator.findRecordingForCall(
-                    context = context,
-                    treeUriString = treeUri,
-                    callId = callId,
-                    phoneNumber = phoneNumber,
-                    contactName = contactName,
-                    callTimestampMs = timestamp,
-                    durationSeconds = durationSeconds
-                )
-            } else null
-
+            // Upload call alert immediately with ZERO SAF I/O wait so Host notifications & 2.2s cellular fallback stay instant.
             val record = CallRecord(
                 callId = callId,
                 phoneNumber = phoneNumber,
@@ -149,18 +138,44 @@ class CallRepository(
                 clientUid = clientUid,
                 clientDeviceName = clientDeviceName,
                 simSlot = simSlot,
-                read = false,
-                hasRecording = matchedRecording != null,
-                recordingFileName = matchedRecording?.fileName ?: "",
-                recordingSizeBytes = matchedRecording?.sizeBytes ?: 0L,
-                recordingDurationMs = matchedRecording?.durationMs ?: 0L,
-                recordingMimeType = matchedRecording?.mimeType ?: ""
+                read = false
             )
 
             val uploadResult = firestoreSource.uploadCallFast(hostUid, record, timeoutMs = 2_200L)
             if (uploadResult.isSuccess) {
                 callDao.updateStatus(callId, QueueStatus.UPLOADED.name)
-                Log.i(TAG, "Call $callId ($callType) uploaded immediately to Host $hostUid (hasRecording=${record.hasRecording})")
+                Log.i(TAG, "Call $callId ($callType) uploaded immediately to Host $hostUid")
+
+                // Discover local call recording metadata asynchronously (NEVER delays live alert or uploads audio bytes)
+                if ((callType == CallType.INCOMING || callType == CallType.OUTGOING) && durationSeconds > 0) {
+                    repoScope.launch {
+                        try {
+                            val treeUri = preferencesRepository.callRecordingsTreeUriFlow.firstOrNull()
+                            val matchedRecording = com.example.recording.CallRecordingLocator.findRecordingForCall(
+                                context = context,
+                                treeUriString = treeUri,
+                                callId = callId,
+                                phoneNumber = phoneNumber,
+                                contactName = contactName,
+                                callTimestampMs = timestamp,
+                                durationSeconds = durationSeconds
+                            )
+                            if (matchedRecording != null) {
+                                firestoreSource.patchCallRecordingMetadata(
+                                    hostUid = hostUid,
+                                    callId = callId,
+                                    fileName = matchedRecording.fileName,
+                                    sizeBytes = matchedRecording.sizeBytes,
+                                    durationMs = matchedRecording.durationMs,
+                                    mimeType = matchedRecording.mimeType
+                                )
+                                Log.i(TAG, "Attached recording metadata asynchronously for call=$callId (${matchedRecording.fileName})")
+                            }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Async call recording metadata lookup failed for $callId", e)
+                        }
+                    }
+                }
                 return Result.success(Unit)
             } else {
                 Log.w(TAG, "Cloud Call upload failed/timed out for $callId. Switching IMMEDIATELY to cellular SMS fallback.")

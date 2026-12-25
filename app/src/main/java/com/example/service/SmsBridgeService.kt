@@ -28,7 +28,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 import android.app.AlarmManager
@@ -55,19 +57,34 @@ class SmsBridgeService : Service() {
         }
     }
 
+    private enum class ServiceLifecycleState {
+        IDLE,
+        RUNNING,
+        STOPPING
+    }
+
+    private enum class NetworkRouteState {
+        UNKNOWN,
+        ONLINE_VALIDATED,
+        OFFLINE_OR_STALLED
+    }
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var wakeLock: PowerManager.WakeLock? = null
     private var roleMonitorJob: kotlinx.coroutines.Job? = null
     private var hostListenerJob: kotlinx.coroutines.Job? = null
+    private var clientRoleMonitorJob: kotlinx.coroutines.Job? = null
+    private var callForwardingObserverJob: kotlinx.coroutines.Job? = null
     private var heartbeatJob: kotlinx.coroutines.Job? = null
     private var clientLinkObserverJob: kotlinx.coroutines.Job? = null
     @Volatile
-    private var isStopping: Boolean = false
+    private var lifecycleState: ServiceLifecycleState = ServiceLifecycleState.IDLE
 
     // ── Network reconnect listener ────────────────────────────────────────────
     // Flushes any SMS/Call queue items that were buffered while the phone was offline.
     private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
-    @Volatile private var wasOffline: Boolean = false
+    @Volatile
+    private var networkRouteState: NetworkRouteState = NetworkRouteState.UNKNOWN
 
     override fun onCreate() {
         super.onCreate()
@@ -92,26 +109,38 @@ class SmsBridgeService : Service() {
         registerNetworkReconnectCallback()
     }
 
+    private fun cancelClientJobs() {
+        clientRoleMonitorJob?.cancel()
+        clientRoleMonitorJob = null
+        callForwardingObserverJob?.cancel()
+        callForwardingObserverJob = null
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        clientLinkObserverJob?.cancel()
+        clientLinkObserverJob = null
+    }
+
     private fun startRoleMonitoringIfNeeded() {
-        if (isStopping || roleMonitorJob?.isActive == true) return
+        if (lifecycleState == ServiceLifecycleState.STOPPING || roleMonitorJob?.isActive == true) return
 
         // Record service active in preferences and handle role-specific monitoring
         roleMonitorJob = serviceScope.launch {
             val app = applicationContext as? SmsBridgeApp ?: return@launch
             app.preferencesRepository.setServiceActive(true)
 
-            app.preferencesRepository.userRoleFlow.collect { role ->
+            // distinctUntilChanged prevents unrelated DataStore edits (e.g. quota counters, popup duration)
+            // from tearing down and restarting listeners and re-firing recent notifications.
+            app.preferencesRepository.userRoleFlow.distinctUntilChanged().collect { role ->
                 if (role == com.example.domain.model.UserRole.HOST) {
                     updateServiceNotification("SMS Bridge Host Active", "Listening for incoming forwarded SMS in real time")
-                    clientLinkObserverJob?.cancel()
-                    clientLinkObserverJob = null
+                    cancelClientJobs()
                     app.clientRecordingStreamResponder.stop()
                     hostListenerJob?.cancel()
                     hostListenerJob = launch {
                         val hostCode = app.authRepository.getHostCode()
                         if (hostCode.isNotEmpty()) {
                             Log.i(TAG, "Host mode active ($hostCode). Starting real-time Firestore SMS and Call listeners...")
-                            
+
                             // 1. SMS Listener
                             launch {
                                 var initialLoadComplete = false
@@ -154,19 +183,16 @@ class SmsBridgeService : Service() {
                                     if (!initialCallsLoadComplete) {
                                         for (call in calls) {
                                             val eventKey = "${call.callId}_${call.callType.name}"
+                                            knownCallEvents.add(eventKey)
                                             val isVeryRecent = (call.uploadedAt > 0 && Math.abs(now - call.uploadedAt) < 60_000L) ||
                                                     Math.abs(now - call.timestamp) < 60_000L
                                             if (isVeryRecent && !call.read) {
-                                                // If an unread call arrived right as the service was starting, do not drop it!
-                                                knownCallEvents.add(eventKey)
-                                                Log.i(TAG, "Recent unread call notified on Host startup: ${call.callId} (${call.callType}, ${call.phoneNumber})")
+                                                // Safe with persistent content-fingerprint dedup: notifies once if missed during startup, never repeats
                                                 com.example.util.HostNotificationManager.showCallNotification(
                                                     context = this@SmsBridgeService,
                                                     callRecord = call,
                                                     hostCode = hostCode
                                                 )
-                                            } else {
-                                                knownCallEvents.add(eventKey)
                                             }
                                         }
                                         initialCallsLoadComplete = true
@@ -196,21 +222,26 @@ class SmsBridgeService : Service() {
                     updateServiceNotification("SMS & Call Bridge Client Active", "Monitoring incoming SMS and Calls in real time")
                     hostListenerJob?.cancel()
                     hostListenerJob = null
+                    cancelClientJobs()
                     app.smsRepository.syncAllPendingMessages()
                     app.callRepository.syncAllPendingCalls()
                     registerCallLogObserver()
-                    launch {
-                        app.preferencesRepository.isCallForwardingEnabledFlow.collect { enabled ->
-                            if (enabled) {
-                                registerCallLogObserver()
+                    callForwardingObserverJob = launch {
+                        app.preferencesRepository.isCallForwardingEnabledFlow
+                            .distinctUntilChanged()
+                            .collect { enabled ->
+                                if (enabled) {
+                                    registerCallLogObserver()
+                                }
                             }
-                        }
                     }
                     // Reactively observe linked Host code changes so heartbeat & link monitor run as soon as paired
-                    launch {
-                        app.preferencesRepository.linkedUidFlow.collect { rawHostCode ->
-                            val linkedHostCode = rawHostCode?.trim()?.uppercase() ?: ""
-                            val clientUid = app.preferencesRepository.getOrCreateDeviceUid()
+                    clientRoleMonitorJob = launch {
+                        app.preferencesRepository.linkedUidFlow
+                            .map { it?.trim()?.uppercase() ?: "" }
+                            .distinctUntilChanged()
+                            .collect { linkedHostCode ->
+                                val clientUid = app.preferencesRepository.getOrCreateDeviceUid()
 
                             heartbeatJob?.cancel()
                             heartbeatJob = null
@@ -429,16 +460,13 @@ class SmsBridgeService : Service() {
         ensureForegroundStarted()
 
         if (intent?.action == ACTION_STOP_SERVICE) {
-            isStopping = true
+            lifecycleState = ServiceLifecycleState.STOPPING
             markRunningState(false)
             roleMonitorJob?.cancel()
             roleMonitorJob = null
             hostListenerJob?.cancel()
             hostListenerJob = null
-            heartbeatJob?.cancel()
-            heartbeatJob = null
-            clientLinkObserverJob?.cancel()
-            clientLinkObserverJob = null
+            cancelClientJobs()
 
             serviceScope.launch {
                 val app = applicationContext as? SmsBridgeApp
@@ -456,7 +484,7 @@ class SmsBridgeService : Service() {
             return START_NOT_STICKY
         }
 
-        isStopping = false
+        lifecycleState = ServiceLifecycleState.RUNNING
         markRunningState(true)
         startRoleMonitoringIfNeeded()
         return START_STICKY
@@ -521,12 +549,11 @@ class SmsBridgeService : Service() {
 
     override fun onDestroy() {
         Log.d(TAG, "SmsBridgeService onDestroy()")
-        isStopping = true
+        lifecycleState = ServiceLifecycleState.IDLE
         markRunningState(false)
         roleMonitorJob?.cancel()
         hostListenerJob?.cancel()
-        heartbeatJob?.cancel()
-        clientLinkObserverJob?.cancel()
+        cancelClientJobs()
         unregisterCallLogObserver()
         unregisterNetworkCallback()
         wakeLock?.let {
@@ -542,40 +569,45 @@ class SmsBridgeService : Service() {
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
 
-            // Seed the initial offline state strictly using validated internet capability
+            // Seed initial route state strictly using validated internet capability on the active default network
             val active = cm.activeNetwork
             val caps = active?.let { cm.getNetworkCapabilities(it) }
-            wasOffline = caps == null ||
-                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
-                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            Log.d(TAG, "Network reconnect callback registered. Initial offline=$wasOffline")
-
-            val request = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
+            val initialValidated = caps != null &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+            networkRouteState = if (initialValidated) {
+                NetworkRouteState.ONLINE_VALIDATED
+            } else {
+                NetworkRouteState.OFFLINE_OR_STALLED
+            }
+            Log.d(TAG, "Default network callback registered. Initial routeState=$networkRouteState")
 
             fun handleValidatedReconnect() {
                 NetworkUtils.markCloudSuccess()
-                if (wasOffline) {
-                    wasOffline = false
+                val wasOfflineOrStalled = networkRouteState != NetworkRouteState.ONLINE_VALIDATED
+                networkRouteState = NetworkRouteState.ONLINE_VALIDATED
+                if (wasOfflineOrStalled) {
                     Log.i(TAG, "📶 Validated internet restored! Circuit breaker reset — flushing offline SMS + Call queue immediately...")
                     serviceScope.launch {
                         try {
                             val app = applicationContext as? SmsBridgeApp ?: return@launch
-                            // Brief stabilization delay before flushing buffered records
                             kotlinx.coroutines.delay(1000L)
-                            val smsFlushed = run {
-                                app.smsRepository.syncAllPendingMessages()
-                                true
-                            }
+                            app.smsRepository.syncAllPendingMessages()
                             val callsFlushed = app.callRepository.syncAllPendingCalls()
-                            Log.i(TAG, "Offline queue flush complete — smsFlushed=$smsFlushed, callsFlushed=$callsFlushed")
+                            Log.i(TAG, "Offline queue flush complete — callsFlushed=$callsFlushed")
                         } catch (e: Exception) {
                             Log.e(TAG, "Error flushing offline queue on reconnect", e)
                         }
                     }
-                } else {
-                    wasOffline = false
+                }
+            }
+
+            fun handleRouteOffline(reason: String) {
+                if (networkRouteState != NetworkRouteState.OFFLINE_OR_STALLED) {
+                    networkRouteState = NetworkRouteState.OFFLINE_OR_STALLED
+                    NetworkUtils.markCloudFailure()
+                    Log.d(TAG, "$reason — tripped fast-failover circuit breaker for instant SMS fallback.")
                 }
             }
 
@@ -592,9 +624,7 @@ class SmsBridgeService : Service() {
                 }
 
                 override fun onLost(network: Network) {
-                    wasOffline = true
-                    NetworkUtils.markCloudFailure()
-                    Log.d(TAG, "📵 Network lost — tripped fast-failover circuit breaker for instant SMS fallback.")
+                    handleRouteOffline("📵 Default network lost")
                 }
 
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
@@ -603,15 +633,22 @@ class SmsBridgeService : Service() {
                         !networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
                     if (isValidated) {
                         handleValidatedReconnect()
-                    } else if (!wasOffline) {
-                        wasOffline = true
-                        NetworkUtils.markCloudFailure()
-                        Log.d(TAG, "⚠️ Network lost validation/internet — tripped fast-failover circuit breaker.")
+                    } else {
+                        handleRouteOffline("⚠️ Default network lost validation/internet")
                     }
                 }
             }
 
-            cm.registerNetworkCallback(request, callback)
+            // Use registerDefaultNetworkCallback (API 24+) so losing a secondary/unused network
+            // never falsely trips the offline SMS fallback circuit breaker while the primary route works.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(callback)
+            } else {
+                val request = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                cm.registerNetworkCallback(request, callback)
+            }
             connectivityCallback = callback
         } catch (e: Exception) {
             Log.e(TAG, "Failed to register network reconnect callback", e)

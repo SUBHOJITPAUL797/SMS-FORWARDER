@@ -41,10 +41,17 @@ class ClientRecordingStreamResponder(
         private const val MAX_BUFFERED_PAUSE_BYTES = 384 * 1024L
     }
 
+    private sealed interface ResponderState {
+        data object Idle : ResponderState
+        data class Listening(
+            val hostCode: String,
+            val clientUid: String,
+            val listenerJob: Job
+        ) : ResponderState
+    }
+
     private val lifecycleLock = Any()
-    private var activeHostCode: String = ""
-    private var activeClientUid: String = ""
-    private var listenerJob: Job? = null
+    private var responderState: ResponderState = ResponderState.Idle
     private var activeStreamJob: Job? = null
     private var activePeer: RecordingDataChannelPeer? = null
     private val handledSessions = Collections.synchronizedSet(mutableSetOf<String>())
@@ -62,17 +69,17 @@ class ClientRecordingStreamResponder(
         }
 
         synchronized(lifecycleLock) {
-            if (listenerJob?.isActive == true &&
-                activeHostCode == normalizedHost &&
-                activeClientUid == normalizedClient
+            val current = responderState
+            if (current is ResponderState.Listening &&
+                current.listenerJob.isActive &&
+                current.hostCode == normalizedHost &&
+                current.clientUid == normalizedClient
             ) {
                 return
             }
             stopLocked()
-            activeHostCode = normalizedHost
-            activeClientUid = normalizedClient
 
-            listenerJob = scope.launch(Dispatchers.IO) {
+            val job = scope.launch(Dispatchers.IO) {
                 Log.i(TAG, "Started P2P Call Recording responder for host=$normalizedHost client=$normalizedClient")
                 signalingSource.observeIncomingStreamRequests(normalizedHost).collect { requests ->
                     if (handledSessions.size > 200) {
@@ -84,6 +91,11 @@ class ClientRecordingStreamResponder(
                     }
                 }
             }
+            responderState = ResponderState.Listening(
+                hostCode = normalizedHost,
+                clientUid = normalizedClient,
+                listenerJob = job
+            )
         }
     }
 
@@ -94,10 +106,11 @@ class ClientRecordingStreamResponder(
     }
 
     private fun stopLocked() {
-        listenerJob?.cancel()
-        listenerJob = null
-        activeHostCode = ""
-        activeClientUid = ""
+        val current = responderState
+        if (current is ResponderState.Listening) {
+            current.listenerJob.cancel()
+        }
+        responderState = ResponderState.Idle
         teardownActiveStream()
     }
 

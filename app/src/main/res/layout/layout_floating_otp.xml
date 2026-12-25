@@ -26,9 +26,10 @@
             android:gravity="center_vertical"
             android:background="@drawable/bg_floating_header"
             android:paddingStart="14dp"
-            android:paddingEnd="10dp"
-            android:paddingTop="9dp"
-            android:paddingBottom="9dp">
+            android:paddingEnd="2dp"
+            android:paddingTop="0dp"
+            android:paddingBottom="0dp"
+            android:minHeight="48dp">
 
             <ImageView
                 android:layout_width="16dp"
@@ -55,23 +56,34 @@
                 android:id="@+id/tv_floating_time"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginEnd="10dp"
-                android:text="SMS · Just now"
-                android:textColor="#D1FAE5"
-                android:textSize="11.5sp" />
+                android:layout_marginEnd="4dp"
+                android:paddingStart="8dp"
+                android:paddingEnd="8dp"
+                android:paddingTop="3dp"
+                android:paddingBottom="3dp"
+                android:text="15s"
+                android:textColor="#ECFDF5"
+                android:textSize="11.5sp"
+                android:textStyle="bold" />
 
-            <!-- Close Button "✕" -->
-            <ImageView
+            <!-- Close Button "✕" with full 48dp touch target -->
+            <FrameLayout
                 android:id="@+id/btn_floating_close"
-                android:layout_width="26dp"
-                android:layout_height="26dp"
-                android:padding="5dp"
-                android:src="@drawable/ic_close"
-                android:tint="#FFFFFF"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:background="?android:attr/selectableItemBackgroundBorderless"
-                android:contentDescription="Close"
+                android:contentDescription="Close OTP popup"
                 android:clickable="true"
-                android:focusable="true" />
+                android:focusable="true">
+
+                <ImageView
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:layout_gravity="center"
+                    android:src="@drawable/ic_close"
+                    android:tint="#FFFFFF"
+                    android:importantForAccessibility="no" />
+            </FrameLayout>
         </LinearLayout>
 
         <!-- Card Body -->

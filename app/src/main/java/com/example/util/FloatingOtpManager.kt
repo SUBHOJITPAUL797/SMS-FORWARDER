@@ -11,33 +11,36 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.Log
-import android.view.GestureDetector
 import android.view.Gravity
 import android.view.LayoutInflater
-import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
 import com.example.R
-import kotlin.math.abs
+import com.example.data.datastore.UserPreferencesRepository
 
 object FloatingOtpManager {
 
     private const val TAG = "FloatingOtpManager"
-    private const val AUTO_DISMISS_DELAY_MS = 15_000L
+    const val DEFAULT_DURATION_SECONDS = UserPreferencesRepository.DEFAULT_FLOATING_OTP_DURATION_SECONDS
+    const val MIN_DURATION_SECONDS = UserPreferencesRepository.MIN_FLOATING_OTP_DURATION_SECONDS
+    const val MAX_DURATION_SECONDS = UserPreferencesRepository.MAX_FLOATING_OTP_DURATION_SECONDS
 
     private sealed interface OverlayState {
         data object Idle : OverlayState
         data class Showing(
+            val sessionToken: Long,
             val view: View,
-            val autoDismissRunnable: Runnable
+            val autoDismissRunnable: Runnable,
+            val countdownRunnable: Runnable,
+            val remainingSeconds: Int
         ) : OverlayState
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var overlayState: OverlayState = OverlayState.Idle
+    private var nextSessionToken: Long = 1L
 
     /**
      * Checks whether the SYSTEM_ALERT_WINDOW permission is granted.
@@ -79,18 +82,25 @@ object FloatingOtpManager {
 
     /**
      * Displays the Truecaller-styled floating OTP card on top of other apps.
+     *
+     * Tapping outside the popup (e.g., while typing the OTP into another app) does NOT dismiss it.
+     * It closes early ONLY via the Close (✕) button or COPY OTP button, or automatically after
+     * [durationSeconds] seconds (default 15s, user-configurable 5..60s).
      */
     fun showFloatingOtp(
         context: Context,
         sender: String,
         otp: String,
         formattedOtp: String,
-        timeString: String = "SMS · Just now"
+        timeString: String = "SMS · Just now",
+        durationSeconds: Int = DEFAULT_DURATION_SECONDS
     ) {
         if (!canDrawOverlays(context)) {
             Log.d(TAG, "Cannot show floating OTP: overlay permission not granted")
             return
         }
+
+        val clampedDuration = durationSeconds.coerceIn(MIN_DURATION_SECONDS, MAX_DURATION_SECONDS)
 
         mainHandler.post {
             try {
@@ -108,23 +118,21 @@ object FloatingOtpManager {
                 val tvSender = view.findViewById<TextView>(R.id.tv_floating_sender)
                 val tvTime = view.findViewById<TextView>(R.id.tv_floating_time)
                 val tvOtp = view.findViewById<TextView>(R.id.tv_floating_otp)
-                val btnClose = view.findViewById<ImageView>(R.id.btn_floating_close)
+                val btnClose = view.findViewById<View>(R.id.btn_floating_close)
                 val btnCopy = view.findViewById<View>(R.id.btn_floating_copy)
-                val rootLayout = view.findViewById<View>(R.id.floating_root)
                 val cardLayout = view.findViewById<View>(R.id.floating_card)
 
                 // 1. Configure Header & Sender details
                 val cleanSender = sender.ifBlank { "SMS Bridge" }
                 tvSender.text = cleanSender
                 tvInitial.text = cleanSender.trim().firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "S"
-
-                val formattedTime = if (timeString.startsWith("SMS")) timeString else "SMS · $timeString"
-                tvTime.text = formattedTime
+                tvTime.text = "${clampedDuration}s"
+                tvTime.contentDescription = "Closes automatically in $clampedDuration seconds"
 
                 // 2. Configure OTP display
                 tvOtp.text = formattedOtp.ifBlank { otp }
 
-                // 3. Actions
+                // 3. Explicit actions ONLY — tapping outside/elsewhere on screen NEVER dismisses
                 btnClose.setOnClickListener {
                     dismiss()
                 }
@@ -135,48 +143,12 @@ object FloatingOtpManager {
                     dismiss()
                 }
 
-                // Tapping outside the card inside the floating root dismisses
-                rootLayout.setOnClickListener {
-                    dismiss()
-                }
-
-                // Prevent card clicks from triggering rootLayout dismiss
-                cardLayout.setOnClickListener {
-                    // Consume click
-                }
-
-                // Swipe-up gesture to dismiss smoothly
-                val gestureDetector = GestureDetector(appContext, object : GestureDetector.SimpleOnGestureListener() {
-                    override fun onFling(
-                        e1: MotionEvent?,
-                        e2: MotionEvent,
-                        velocityX: Float,
-                        velocityY: Float
-                    ): Boolean {
-                        if (e1 != null && (e1.y - e2.y) > 60 && abs(velocityY) > 150) {
-                            dismiss()
-                            return true
-                        }
-                        return false
-                    }
-                })
-
-                cardLayout.setOnTouchListener { _, event ->
-                    gestureDetector.onTouchEvent(event)
-                    false // Return false so click listeners on buttons still fire
-                }
-
-                // Dismiss on outside touch (when touching completely outside the window frame)
-                view.setOnTouchListener { _, event ->
-                    if (event.action == MotionEvent.ACTION_OUTSIDE) {
-                        dismiss()
-                        true
-                    } else {
-                        false
-                    }
-                }
+                // Consume taps on the card body safely so they don't fall through unexpectedly
+                cardLayout.setOnClickListener { }
 
                 // 4. WindowManager Layout Parameters
+                // IMPORTANT: Do NOT set FLAG_WATCH_OUTSIDE_TOUCH — touches outside the card go straight
+                // to the underlying app (so the user can tap OTP fields & type while reading the popup).
                 val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                 } else {
@@ -192,8 +164,8 @@ object FloatingOtpManager {
                     WindowManager.LayoutParams.WRAP_CONTENT,
                     layoutType,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                     PixelFormat.TRANSLUCENT
                 ).apply {
                     gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -201,12 +173,40 @@ object FloatingOtpManager {
                     windowAnimations = android.R.style.Animation_Dialog
                 }
 
-                val runnable = Runnable { dismiss() }
-                windowManager.addView(view, params)
-                overlayState = OverlayState.Showing(view = view, autoDismissRunnable = runnable)
-                mainHandler.postDelayed(runnable, AUTO_DISMISS_DELAY_MS)
+                val sessionToken = nextSessionToken++
+                val autoDismissRunnable = Runnable {
+                    val active = overlayState as? OverlayState.Showing
+                    if (active != null && active.sessionToken == sessionToken) {
+                        dismissInternal()
+                    }
+                }
 
-                Log.d(TAG, "Floating OTP overlay successfully shown for sender=$cleanSender, otp=$otp")
+                val countdownRunnable = object : Runnable {
+                    override fun run() {
+                        val active = overlayState as? OverlayState.Showing ?: return
+                        if (active.sessionToken != sessionToken) return
+                        val nextRemaining = (active.remainingSeconds - 1).coerceAtLeast(0)
+                        overlayState = active.copy(remainingSeconds = nextRemaining)
+                        tvTime.text = "${nextRemaining}s"
+                        tvTime.contentDescription = "Closes automatically in $nextRemaining seconds"
+                        if (nextRemaining > 0) {
+                            mainHandler.postDelayed(this, 1_000L)
+                        }
+                    }
+                }
+
+                windowManager.addView(view, params)
+                overlayState = OverlayState.Showing(
+                    sessionToken = sessionToken,
+                    view = view,
+                    autoDismissRunnable = autoDismissRunnable,
+                    countdownRunnable = countdownRunnable,
+                    remainingSeconds = clampedDuration
+                )
+                mainHandler.postDelayed(autoDismissRunnable, clampedDuration * 1_000L)
+                mainHandler.postDelayed(countdownRunnable, 1_000L)
+
+                Log.d(TAG, "Floating OTP overlay shown for sender=$cleanSender, duration=${clampedDuration}s, baseTime=$timeString")
             } catch (e: Exception) {
                 Log.e(TAG, "Error displaying floating OTP window", e)
             }
@@ -228,6 +228,7 @@ object FloatingOtpManager {
         val current = overlayState as? OverlayState.Showing ?: return
         overlayState = OverlayState.Idle
         mainHandler.removeCallbacks(current.autoDismissRunnable)
+        mainHandler.removeCallbacks(current.countdownRunnable)
 
         val view = current.view
         try {

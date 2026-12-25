@@ -185,16 +185,16 @@ class SmsRepository(
             return Result.success(Unit)
         }
 
-        val timeBucket = receivedAt / 4_000L
-        val dedupKey = "${sender.trim()}|${body.trim()}|$timeBucket"
+        val dedupKey = "${sender.trim().lowercase()}|${body.trim()}"
         val now = System.currentTimeMillis()
-        val lastSeen = recentSmsCache[dedupKey]
-
-        if (lastSeen != null && (now - lastSeen) < 4_000L) {
-            Log.d(TAG, "Duplicate broadcast SMS ignored by dedup cache: $dedupKey")
-            return Result.success(Unit)
+        synchronized(recentSmsCache) {
+            val lastSeen = recentSmsCache[dedupKey]
+            if (lastSeen != null && (now - lastSeen) < 8_000L) {
+                Log.d(TAG, "Duplicate broadcast SMS ignored by sliding dedup cache: $dedupKey")
+                return Result.success(Unit)
+            }
+            recentSmsCache[dedupKey] = now
         }
-        recentSmsCache[dedupKey] = now
 
         val entity = SmsQueueEntity(
             messageId = messageId,
@@ -240,7 +240,7 @@ class SmsRepository(
         // 3. Instant Smart Fallback: Send via Cellular SMS immediately without delay (anti-loop protected)
         val isBridgeControlSms = body.startsWith("[FWD:") || body.startsWith("[CALL ALERT]")
         if (!isBridgeControlSms) {
-            val fallbackKey = "sms_$messageId"
+            val fallbackKey = "sms_fp|${sender.trim().lowercase()}|${body.trim()}"
             val shouldSend = synchronized(recentFallbackSentCache) {
                 val lastFallback = recentFallbackSentCache[fallbackKey]
                 if (lastFallback == null || (System.currentTimeMillis() - lastFallback) > 15_000L) {

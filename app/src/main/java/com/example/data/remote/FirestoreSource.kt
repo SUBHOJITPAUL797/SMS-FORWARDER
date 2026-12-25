@@ -660,6 +660,39 @@ class FirestoreSource(private val firestore: FirebaseFirestore) {
     }
 
     /**
+     * Merges only call recording metadata fields so background SAF discovery never
+     * overwrites read state or other fields updated concurrently by the Host.
+     */
+    suspend fun patchCallRecordingMetadata(
+        hostUid: String,
+        callId: String,
+        fileName: String,
+        sizeBytes: Long,
+        durationMs: Long,
+        mimeType: String
+    ): Result<Unit> {
+        return try {
+            val patch = mapOf(
+                "hasRecording" to true,
+                "recordingFileName" to fileName,
+                "recordingSizeBytes" to sizeBytes,
+                "recordingDurationMs" to durationMs,
+                "recordingMimeType" to mimeType
+            )
+            firestore.collection(COLLECTION_CALLS)
+                .document(hostUid)
+                .collection("calls")
+                .document(callId)
+                .set(patch, SetOptions.merge())
+                .await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to patch recording metadata for call=$callId", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
      * Fast, strictly time-bounded cloud Call upload used by real-time call forwarding
      * so broken/stalled data switches to cellular SMS within ~2.2 seconds.
      */

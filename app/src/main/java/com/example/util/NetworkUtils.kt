@@ -9,6 +9,11 @@ object NetworkUtils {
     private const val TAG = "NetworkUtils"
     private const val CIRCUIT_OPEN_DURATION_MS = 15_000L
 
+    enum class CloudCircuitState {
+        CLOSED,
+        OPEN
+    }
+
     @Volatile
     private var lastCloudFailureAtMs: Long = 0L
 
@@ -31,11 +36,16 @@ object NetworkUtils {
         }
     }
 
-    fun isCloudCircuitOpen(): Boolean {
+    fun getCircuitState(nowMs: Long = System.currentTimeMillis()): CloudCircuitState {
         val lastFail = lastCloudFailureAtMs
-        if (lastFail == 0L) return false
-        return (System.currentTimeMillis() - lastFail) < CIRCUIT_OPEN_DURATION_MS
+        return if (lastFail != 0L && (nowMs - lastFail) < CIRCUIT_OPEN_DURATION_MS) {
+            CloudCircuitState.OPEN
+        } else {
+            CloudCircuitState.CLOSED
+        }
     }
+
+    fun isCloudCircuitOpen(): Boolean = getCircuitState() == CloudCircuitState.OPEN
 
     /**
      * Strictly checks if the device has an active, Android-validated internet connection

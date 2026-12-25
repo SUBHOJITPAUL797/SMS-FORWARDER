@@ -33,7 +33,12 @@ class UserPreferencesRepository(private val context: Context) {
         val KEY_HOST_CODE = stringPreferencesKey("host_code")
         val KEY_AUTOSTART_CONFIGURED = booleanPreferencesKey("autostart_configured")
         val KEY_FLOATING_OTP_ENABLED = booleanPreferencesKey("floating_otp_enabled")
+        val KEY_FLOATING_OTP_DURATION_SECONDS = intPreferencesKey("floating_otp_duration_seconds")
         val KEY_CALL_FORWARDING_ENABLED = booleanPreferencesKey("call_forwarding_enabled")
+
+        const val DEFAULT_FLOATING_OTP_DURATION_SECONDS = 15
+        const val MIN_FLOATING_OTP_DURATION_SECONDS = 5
+        const val MAX_FLOATING_OTP_DURATION_SECONDS = 60
 
         // Offline Cellular SMS Fallback Preferences
         val KEY_OFFLINE_SMS_FALLBACK_ENABLED = booleanPreferencesKey("offline_sms_fallback_enabled")
@@ -60,6 +65,11 @@ class UserPreferencesRepository(private val context: Context) {
 
     val isFloatingOtpEnabledFlow: Flow<Boolean> = dataStore.data.map { preferences ->
         preferences[KEY_FLOATING_OTP_ENABLED] ?: false
+    }
+
+    val floatingOtpDurationSecondsFlow: Flow<Int> = dataStore.data.map { preferences ->
+        (preferences[KEY_FLOATING_OTP_DURATION_SECONDS] ?: DEFAULT_FLOATING_OTP_DURATION_SECONDS)
+            .coerceIn(MIN_FLOATING_OTP_DURATION_SECONDS, MAX_FLOATING_OTP_DURATION_SECONDS)
     }
 
     val isAutoStartConfiguredFlow: Flow<Boolean> = dataStore.data.map { preferences ->
@@ -180,6 +190,13 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setFloatingOtpEnabled(enabled: Boolean) {
         dataStore.edit { preferences ->
             preferences[KEY_FLOATING_OTP_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setFloatingOtpDurationSeconds(seconds: Int) {
+        val clamped = seconds.coerceIn(MIN_FLOATING_OTP_DURATION_SECONDS, MAX_FLOATING_OTP_DURATION_SECONDS)
+        dataStore.edit { preferences ->
+            preferences[KEY_FLOATING_OTP_DURATION_SECONDS] = clamped
         }
     }
 
