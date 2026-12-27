@@ -70,6 +70,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.FlipToFront
@@ -229,6 +230,7 @@ private sealed interface HostModalState {
     data object BatchDeleteCalls : HostModalState
     data class MessageDetail(val message: SmsMessage) : HostModalState
     data class CallHistory(val call: CallRecord) : HostModalState
+    data class RemoteRecordingFolder(val clientUid: String, val retryCall: CallRecord? = null) : HostModalState
     data class UpdateAvailable(val info: UpdateChecker.UpdateInfo) : HostModalState
 }
 
@@ -525,6 +527,12 @@ fun HostHomeScreen(
                 onTogglePlayRecording = { viewModel.togglePlayCallRecording(it) },
                 onSeekRecording = { viewModel.seekCallRecording(it) },
                 onStopRecording = { viewModel.stopCallRecording() },
+                onConfigureClientFolder = { call ->
+                    activeModal = HostModalState.RemoteRecordingFolder(
+                        clientUid = call.clientUid,
+                        retryCall = call
+                    )
+                },
                 onCallBack = { number ->
                     try {
                         val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${number.trim()}")).apply {
@@ -603,6 +611,21 @@ fun HostHomeScreen(
                         Text("Cancel", color = TextSecondary)
                     }
                 }
+            )
+        }
+
+        is HostModalState.RemoteRecordingFolder -> {
+            RemoteRecordingFolderSheet(
+                devices = connectedDevices,
+                initialClientUid = modal.clientUid,
+                showRetryStreamButton = modal.retryCall != null,
+                onSendFolderRequest = { clientUid, folderPath, onDone ->
+                    viewModel.requestClientRecordingFolder(clientUid, folderPath, onDone)
+                },
+                onRetryStream = {
+                    modal.retryCall?.let { viewModel.togglePlayCallRecording(it) }
+                },
+                onDismiss = { activeModal = HostModalState.None }
             )
         }
     }
@@ -1011,6 +1034,12 @@ fun HostHomeScreen(
                     onTogglePlayRecording = { viewModel.togglePlayCallRecording(it) },
                     onSeekRecording = { viewModel.seekCallRecording(it) },
                     onStopRecording = { viewModel.stopCallRecording() },
+                    onConfigureClientFolder = { call ->
+                        activeModal = HostModalState.RemoteRecordingFolder(
+                            clientUid = call.clientUid,
+                            retryCall = call
+                        )
+                    },
                     onCallClick = { call ->
                         if (isCallSelectionMode) {
                             viewModel.toggleCallSelection(call.callId)
@@ -1051,6 +1080,12 @@ fun HostHomeScreen(
                                 Toast.LENGTH_LONG
                             ).show()
                         }
+                    },
+                    onConfigureRecordingFolder = { clientUid ->
+                        activeModal = HostModalState.RemoteRecordingFolder(
+                            clientUid = clientUid,
+                            retryCall = null
+                        )
                     },
                     onDisconnectClient = { device ->
                         viewModel.disconnectClient(device.clientUid, device.clientDeviceName)
@@ -1655,6 +1690,7 @@ private fun HostCallsTab(
     onTogglePlayRecording: (CallRecord) -> Unit,
     onSeekRecording: (Long) -> Unit,
     onStopRecording: () -> Unit,
+    onConfigureClientFolder: (CallRecord) -> Unit,
     onCallClick: (CallRecord) -> Unit,
     onCallLongClick: (CallRecord) -> Unit
 ) {
@@ -1768,6 +1804,7 @@ private fun HostCallsTab(
                         onTogglePlayRecording = { onTogglePlayRecording(call) },
                         onSeekRecording = onSeekRecording,
                         onStopRecording = onStopRecording,
+                        onConfigureClientFolder = { onConfigureClientFolder(call) },
                         onClick = { onCallClick(call) },
                         onLongClick = { onCallLongClick(call) }
                     )
@@ -1808,6 +1845,7 @@ private fun HostCallCard(
     onTogglePlayRecording: () -> Unit,
     onSeekRecording: (Long) -> Unit,
     onStopRecording: () -> Unit,
+    onConfigureClientFolder: () -> Unit,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -1926,7 +1964,8 @@ private fun HostCallCard(
                     streamState = recordingStreamState,
                     onTogglePlay = onTogglePlayRecording,
                     onSeek = onSeekRecording,
-                    onStop = onStopRecording
+                    onStop = onStopRecording,
+                    onConfigureClientFolder = onConfigureClientFolder
                 )
             }
         }
@@ -1944,6 +1983,7 @@ private fun HostDevicesTab(
     onOpenQrSheet: () -> Unit,
     onScanClientQr: () -> Unit,
     onRequestClientLocation: (String) -> Unit,
+    onConfigureRecordingFolder: (String) -> Unit,
     onDisconnectClient: (ConnectedDevice) -> Unit,
     onOpenWalkieTalkie: () -> Unit
 ) {
@@ -2131,7 +2171,83 @@ private fun HostDevicesTab(
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(14.dp))
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        // Live Call Recordings Folder health strip + 1-tap remote setter
+                        val recBadgeColor = when {
+                            device.recordingFolderRestricted -> AmberWarning
+                            device.recordingFolderLinked && !device.recordingPermissionValid -> AmberWarning
+                            device.recordingFolderLinked && device.recordingFileCount > 0 -> EmeraldBright
+                            device.recordingFolderLinked -> AmberWarning
+                            else -> CyanTertiary
+                        }
+                        val recBadgeBg = when {
+                            device.recordingFolderRestricted -> AmberSurface
+                            device.recordingFolderLinked && !device.recordingPermissionValid -> AmberSurface
+                            device.recordingFolderLinked && device.recordingFileCount > 0 -> EmeraldSurface
+                            device.recordingFolderLinked -> AmberSurface
+                            else -> CyanSurface
+                        }
+                        val recBadgeText = when {
+                            device.recordingFolderRestricted -> "Android/data blocked • Tap to change folder"
+                            device.recordingFolderLinked && !device.recordingPermissionValid -> "Folder permission expired • Tap to re-link"
+                            device.recordingFolderLinked && device.recordingFileCount > 0 ->
+                                "${device.recordingFolderPath.ifBlank { "Linked folder" }} • ${device.recordingFileCount} audio file(s)"
+                            device.recordingFolderLinked ->
+                                "${device.recordingFolderPath.ifBlank { "Linked folder" }} • 0 audio files found"
+                            device.hasPendingRecordingFolderRequest ->
+                                "Waiting for Client: ${device.requestedRecordingFolderPath}"
+                            else -> "Call Recordings folder not set • Tap to configure"
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = recBadgeBg,
+                            border = BorderStroke(1.dp, recBadgeColor.copy(alpha = 0.38f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onConfigureRecordingFolder(device.clientUid) }
+                                .testTag("device_recording_folder_${device.clientUid}")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.FolderOpen,
+                                        contentDescription = "Call Recordings Folder",
+                                        tint = recBadgeColor,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = recBadgeText,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = recBadgeColor,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Set Folder",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = recBadgeColor
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2142,7 +2258,9 @@ private fun HostDevicesTab(
                                 onClick = { onRequestClientLocation(device.clientUid) },
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary, contentColor = ObsidianBg),
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
                             ) {
                                 Icon(Icons.Default.LocationOn, null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
@@ -2161,7 +2279,9 @@ private fun HostDevicesTab(
                                     },
                                     shape = RoundedCornerShape(12.dp),
                                     border = BorderStroke(1.dp, CyanTertiary.copy(alpha = 0.5f)),
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
                                 ) {
                                     Text("Open Map ↗", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = CyanTertiary, maxLines = 1, softWrap = false)
                                 }
@@ -2170,7 +2290,7 @@ private fun HostDevicesTab(
                             IconButton(
                                 onClick = { onDisconnectClient(device) },
                                 modifier = Modifier
-                                    .size(42.dp)
+                                    .size(48.dp)
                                     .background(CrimsonSurface, RoundedCornerShape(12.dp))
                                     .border(1.dp, CrimsonError.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
                                     .testTag("unlink_device_${device.clientUid}")
@@ -2736,6 +2856,7 @@ private fun CallHistoryModalSheet(
     onTogglePlayRecording: (CallRecord) -> Unit,
     onSeekRecording: (Long) -> Unit,
     onStopRecording: () -> Unit,
+    onConfigureClientFolder: (CallRecord) -> Unit,
     onCallBack: (String) -> Unit,
     onCopyNumber: (String) -> Unit,
     onDeleteSingle: (String) -> Unit,
@@ -2844,7 +2965,8 @@ private fun CallHistoryModalSheet(
                                 streamState = recordingStreamState,
                                 onTogglePlay = { onTogglePlayRecording(entry) },
                                 onSeek = onSeekRecording,
-                                onStop = onStopRecording
+                                onStop = onStopRecording,
+                                onConfigureClientFolder = { onConfigureClientFolder(entry) }
                             )
                         }
                     }

@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -81,6 +82,7 @@ fun CallRecordingPlayerStrip(
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
     onStop: () -> Unit,
+    onConfigureClientFolder: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val isActiveForThisCall = streamState.activeCallId == call.callId &&
@@ -102,7 +104,8 @@ fun CallRecordingPlayerStrip(
                 streamState = streamState,
                 onTogglePlay = onTogglePlay,
                 onSeek = onSeek,
-                onStop = onStop
+                onStop = onStop,
+                onConfigureClientFolder = onConfigureClientFolder
             )
         }
     }
@@ -222,7 +225,8 @@ private fun ExpandedRecordingPlayer(
     streamState: RecordingStreamUiState,
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
-    onStop: () -> Unit
+    onStop: () -> Unit,
+    onConfigureClientFolder: (() -> Unit)? = null
 ) {
     val isError = streamState.phase == RecordingPlaybackPhase.ERROR
     val isBusy = streamState.phase == RecordingPlaybackPhase.CONNECTING ||
@@ -384,6 +388,43 @@ private fun ExpandedRecordingPlayer(
                         tint = TextSecondary,
                         modifier = Modifier.size(18.dp)
                     )
+                }
+            }
+
+            if (isError && onConfigureClientFolder != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = CyanSurface.copy(alpha = 0.85f),
+                    border = BorderStroke(1.dp, CyanTertiary.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onConfigureClientFolder)
+                        .testTag("set_client_folder_from_error_${call.callId}")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = androidx.compose.material.icons.Icons.Default.FolderOpen,
+                            contentDescription = "Set Recording Folder on Client",
+                            tint = CyanTertiary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Set Recording Folder on Client",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = CyanTertiary
+                        )
+                    }
                 }
             }
 

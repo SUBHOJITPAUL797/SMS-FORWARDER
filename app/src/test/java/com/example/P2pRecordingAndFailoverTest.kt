@@ -536,4 +536,74 @@ class P2pRecordingAndFailoverTest {
         )
         assertEquals(Long.MIN_VALUE, unknownCollision)
     }
+
+    @Test
+    fun callRecordingLocator_matchesBcrIsoTimestampEmojiAndFlagsAndroidDataUri() {
+        val bcrName = "20261227_210420.739+0530_IN_sim2_+918927408840_Babai❤️_.oga"
+        assertTrue(CallRecordingLocator.isAudioFile(bcrName, ""))
+        assertEquals("audio/ogg", CallRecordingLocator.resolveMimeType(bcrName, ""))
+
+        // Exact epoch for 2026-12-27 21:04:20.739+05:30 regardless of JVM default timezone
+        val callStartIstMs = Calendar.getInstance(java.util.TimeZone.getTimeZone("GMT+05:30")).apply {
+            set(2026, Calendar.DECEMBER, 27, 21, 4, 20)
+            set(Calendar.MILLISECOND, 739)
+        }.timeInMillis
+
+        val parsed = CallRecordingLocator.parseEmbeddedTimestamp(
+            bcrName.substringBeforeLast('.'),
+            referenceYearMs = callStartIstMs
+        )
+        assertEquals(callStartIstMs, parsed.timestampMs)
+        assertFalse("TZ offset should be stripped from identity text", parsed.textWithoutTimestamp.contains("+0530"))
+        assertFalse("Fractional ms should be stripped from identity text", parsed.textWithoutTimestamp.contains(".739"))
+
+        val bcrScore = CallRecordingLocator.scoreCandidate(
+            displayName = bcrName,
+            parentPath = "Call",
+            sizeBytes = 1_240_000L,
+            lastModifiedMs = callStartIstMs + 1_260_000L, // saved ~21 min later at call end (9:25 PM)
+            callId = "bcr_1",
+            phoneNumber = "+918927408840",
+            contactName = "Babai❤️",
+            callTimestampMs = callStartIstMs,
+            durationSeconds = 1_260
+        )
+        assertTrue("BCR filename should match top tier", bcrScore > 1_190_000L)
+
+        assertTrue(CallRecordingLocator.isRestrictedAndroidDataUri("content://com.android.externalstorage.documents/tree/primary%3AAndroid%2Fdata%2Fcom.chiller3.bcr%2Ffiles"))
+        assertTrue(CallRecordingLocator.isRestrictedAndroidDataUri("/storage/emulated/0/Android/data/com.chiller3.bcr/files/"))
+        assertFalse(CallRecordingLocator.isRestrictedAndroidDataUri("content://com.android.externalstorage.documents/tree/primary%3ARecordings%2FCall"))
+    }
+
+    @Test
+    fun callRecordingLocator_sanitizesPathsAndConnectedDeviceMapsRecordingStatus() {
+        assertEquals("Recordings/Call", CallRecordingLocator.sanitizeRelativeFolderPath("/storage/emulated/0/Recordings/Call/"))
+        assertEquals("MIUI/sound_recorder/call_rec", CallRecordingLocator.sanitizeRelativeFolderPath("/sdcard/MIUI\\sound_recorder\\call_rec"))
+        assertEquals("BCR", CallRecordingLocator.sanitizeRelativeFolderPath("../BCR/./"))
+        assertEquals("Recordings/Call", CallRecordingLocator.extractReadableFolderPath("content://com.android.externalstorage.documents/tree/primary%3ARecordings%2FCall"))
+        assertTrue(CallRecordingLocator.FOLDER_PRESETS.any { it.label.contains("BCR", ignoreCase = true) })
+
+        val device = com.example.domain.model.ConnectedDevice.fromMap(
+            mapOf(
+                "clientUid" to "client_1",
+                "clientDeviceName" to "Xiaomi Redmi",
+                "active" to true,
+                "lastSeenAt" to 1000L,
+                "requestedRecordingFolderPath" to "Recordings/Call",
+                "recordingFolderRequestedAt" to 5000L,
+                "recordingFolderStatus" to mapOf(
+                    "path" to "Android/data/com.chiller3.bcr/files",
+                    "isLinked" to true,
+                    "permissionValid" to true,
+                    "isRestricted" to true,
+                    "fileCount" to 0,
+                    "updatedAt" to 2000L
+                )
+            )
+        )
+        assertNotNull(device)
+        assertTrue(device!!.recordingFolderRestricted)
+        assertTrue(device.hasPendingRecordingFolderRequest)
+        assertEquals(0, device.recordingFileCount)
+    }
 }

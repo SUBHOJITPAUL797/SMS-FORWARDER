@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.domain.model.UserRole
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
@@ -55,6 +56,8 @@ class UserPreferencesRepository(private val context: Context) {
         val KEY_LOCATION_TRIGGER_KEYWORD = stringPreferencesKey("location_trigger_keyword")
         val KEY_LAST_HANDLED_LOCATION_REQ_AT = longPreferencesKey("last_handled_location_req_at")
         val KEY_CALL_RECORDINGS_TREE_URI = stringPreferencesKey("call_recordings_tree_uri")
+        val KEY_REQUESTED_RECORDING_FOLDER_PATH = stringPreferencesKey("requested_recording_folder_path")
+        val KEY_LAST_HANDLED_FOLDER_REQ_AT = longPreferencesKey("last_handled_folder_req_at")
     }
 
     private val quotaMutex = Mutex()
@@ -248,6 +251,10 @@ class UserPreferencesRepository(private val context: Context) {
         preferences[KEY_CALL_RECORDINGS_TREE_URI]?.ifBlank { null }
     }
 
+    val requestedRecordingFolderPathFlow: Flow<String> = dataStore.data.map { preferences ->
+        preferences[KEY_REQUESTED_RECORDING_FOLDER_PATH].orEmpty()
+    }
+
     suspend fun setCallRecordingsTreeUri(uri: String?) {
         dataStore.edit { preferences ->
             if (uri.isNullOrBlank()) {
@@ -256,6 +263,30 @@ class UserPreferencesRepository(private val context: Context) {
                 preferences[KEY_CALL_RECORDINGS_TREE_URI] = uri.trim()
             }
         }
+    }
+
+    suspend fun setRequestedRecordingFolder(path: String, requestedAt: Long) {
+        dataStore.edit { preferences ->
+            val trimmed = path.trim()
+            if (trimmed.isBlank()) {
+                preferences.remove(KEY_REQUESTED_RECORDING_FOLDER_PATH)
+            } else {
+                preferences[KEY_REQUESTED_RECORDING_FOLDER_PATH] = trimmed
+            }
+            if (requestedAt > 0L) {
+                preferences[KEY_LAST_HANDLED_FOLDER_REQ_AT] = requestedAt
+            }
+        }
+    }
+
+    suspend fun clearRequestedRecordingFolder() {
+        dataStore.edit { preferences ->
+            preferences.remove(KEY_REQUESTED_RECORDING_FOLDER_PATH)
+        }
+    }
+
+    suspend fun getLastHandledFolderReqAt(): Long {
+        return dataStore.data.map { it[KEY_LAST_HANDLED_FOLDER_REQ_AT] ?: 0L }.first()
     }
 
     suspend fun setOfflineSmsFallbackEnabled(enabled: Boolean) {

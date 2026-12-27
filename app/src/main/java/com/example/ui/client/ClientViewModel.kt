@@ -105,9 +105,52 @@ class ClientViewModel(
         .callRecordingsTreeUriFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
+    val requestedRecordingFolderPath: StateFlow<String> = SmsBridgeApp.instance.preferencesRepository
+        .requestedRecordingFolderPathFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+
     fun setCallRecordingsTreeUri(uri: String?) {
         viewModelScope.launch {
             SmsBridgeApp.instance.preferencesRepository.setCallRecordingsTreeUri(uri)
+        }
+    }
+
+    fun clearRequestedRecordingFolder() {
+        viewModelScope.launch {
+            SmsBridgeApp.instance.preferencesRepository.clearRequestedRecordingFolder()
+        }
+    }
+
+    fun syncRecordingFolderStatusToHost(
+        context: android.content.Context,
+        treeUriString: String?,
+        clearRequest: Boolean = false
+    ) {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val app = SmsBridgeApp.instance
+                val hostCode = app.preferencesRepository.linkedUidFlow.firstOrNull()
+                    ?.trim()?.uppercase()
+                if (hostCode.isNullOrBlank()) return@launch
+                val clientUid = app.preferencesRepository.getOrCreateDeviceUid()
+                val summary = com.example.recording.CallRecordingLocator.inspectFolderStatus(context, treeUriString)
+                val isRestricted = com.example.recording.CallRecordingLocator.isRestrictedAndroidDataUri(treeUriString)
+                val statusMap = mapOf<String, Any>(
+                    "path" to com.example.recording.CallRecordingLocator.extractReadableFolderPath(treeUriString),
+                    "isLinked" to summary.isFolderLinked,
+                    "permissionValid" to summary.permissionValid,
+                    "isRestricted" to isRestricted,
+                    "fileCount" to summary.fileCount,
+                    "error" to (summary.folderError ?: ""),
+                    "updatedAt" to System.currentTimeMillis()
+                )
+                app.smsRepository.updateClientRecordingStatus(
+                    hostCode = hostCode,
+                    clientUid = clientUid,
+                    statusData = statusMap,
+                    clearRequest = clearRequest
+                )
+            } catch (_: Exception) {}
         }
     }
 

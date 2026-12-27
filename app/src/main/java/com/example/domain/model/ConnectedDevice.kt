@@ -11,7 +11,10 @@ data class ConnectedDevice(
     val active: Boolean,
     val lastSeenAt: Long,
     val lastLocation: Map<String, Any>? = null,
-    val locationRequestedAt: Long = 0L
+    val locationRequestedAt: Long = 0L,
+    val recordingFolderStatus: Map<String, Any>? = null,
+    val requestedRecordingFolderPath: String = "",
+    val recordingFolderRequestedAt: Long = 0L
 ) {
     val mapsUrl: String?
         get() = lastLocation?.get("mapsUrl") as? String
@@ -27,6 +30,30 @@ data class ConnectedDevice(
 
     val locationTimestamp: Long?
         get() = (lastLocation?.get("timestamp") as? Number)?.toLong()
+
+    val recordingFolderPath: String
+        get() = (recordingFolderStatus?.get("path") as? String).orEmpty()
+
+    val recordingFileCount: Int
+        get() = (recordingFolderStatus?.get("fileCount") as? Number)?.toInt() ?: 0
+
+    val recordingPermissionValid: Boolean
+        get() = recordingFolderStatus?.get("permissionValid") as? Boolean ?: true
+
+    val recordingFolderRestricted: Boolean
+        get() = recordingFolderStatus?.get("isRestricted") as? Boolean ?: false
+
+    val recordingFolderLinked: Boolean
+        get() = recordingFolderStatus?.get("isLinked") as? Boolean ?: recordingFolderPath.isNotBlank()
+
+    val recordingFolderError: String?
+        get() = (recordingFolderStatus?.get("error") as? String)?.ifBlank { null }
+
+    val recordingFolderUpdatedAt: Long
+        get() = (recordingFolderStatus?.get("updatedAt") as? Number)?.toLong() ?: 0L
+
+    val hasPendingRecordingFolderRequest: Boolean
+        get() = requestedRecordingFolderPath.isNotBlank() && recordingFolderRequestedAt > recordingFolderUpdatedAt
 
     /** Human-readable "last seen" string */
     fun lastSeenLabel(): String {
@@ -51,7 +78,10 @@ data class ConnectedDevice(
                 active = data["active"] as? Boolean ?: true,
                 lastSeenAt = (data["lastSeenAt"] as? Number)?.toLong() ?: 0L,
                 lastLocation = data["lastLocation"] as? Map<String, Any>,
-                locationRequestedAt = (data["locationRequestedAt"] as? Number)?.toLong() ?: 0L
+                locationRequestedAt = (data["locationRequestedAt"] as? Number)?.toLong() ?: 0L,
+                recordingFolderStatus = data["recordingFolderStatus"] as? Map<String, Any>,
+                requestedRecordingFolderPath = (data["requestedRecordingFolderPath"] as? String).orEmpty(),
+                recordingFolderRequestedAt = (data["recordingFolderRequestedAt"] as? Number)?.toLong() ?: 0L
             )
         }
     }

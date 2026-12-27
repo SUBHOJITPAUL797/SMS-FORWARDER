@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -236,6 +237,7 @@ fun ClientHomeScreen(
     val locationTriggerKeyword by viewModel.locationTriggerKeyword.collectAsStateWithLifecycle()
     val isServiceRunning by viewModel.isServiceActive.collectAsStateWithLifecycle()
     val callRecordingsTreeUri by viewModel.callRecordingsTreeUri.collectAsStateWithLifecycle()
+    val requestedRecordingFolderPath by viewModel.requestedRecordingFolderPath.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(ClientNavTab.BRIDGE) }
     var hasInitializedService by rememberSaveable { mutableStateOf(false) }
@@ -334,14 +336,23 @@ fun ClientHomeScreen(
                 CallRecordingLocator.hasPersistedReadPermission(context, uri.toString())
             }
             viewModel.setCallRecordingsTreeUri(uri.toString())
+            val isRestricted = CallRecordingLocator.isRestrictedAndroidDataUri(uri.toString())
+            viewModel.syncRecordingFolderStatusToHost(
+                context = context,
+                treeUriString = uri.toString(),
+                clearRequest = !isRestricted
+            )
+            if (!isRestricted) {
+                viewModel.clearRequestedRecordingFolder()
+            }
             Toast.makeText(
                 context,
-                if (permGranted) {
-                    "Call recordings folder linked for P2P chunked streaming!"
-                } else {
-                    "Folder selected, but persistent read permission was denied. Please pick a recordings subfolder."
+                when {
+                    isRestricted -> "Android blocks reading Android/data. Change BCR Output directory to Recordings/Call, then link it here."
+                    permGranted -> "Call recordings folder linked & synced to Host!"
+                    else -> "Folder selected, but persistent read permission was denied. Please pick a recordings subfolder."
                 },
-                Toast.LENGTH_SHORT
+                Toast.LENGTH_LONG
             ).show()
         }
     }
@@ -1106,6 +1117,7 @@ fun ClientHomeScreen(
                     isTestingGps = isTestingGps,
                     isAutoStartConfigured = isAutoStartConfigured,
                     callRecordingsTreeUri = callRecordingsTreeUri,
+                    requestedRecordingFolderPath = requestedRecordingFolderPath,
                     onToggleOfflineFallback = { enabled ->
                         if (enabled && !hasSendSmsPermission) {
                             sendSmsPermissionLauncher.launch(Manifest.permission.SEND_SMS)
@@ -1134,10 +1146,16 @@ fun ClientHomeScreen(
                             viewModel.setCallForwardingEnabled(enabled)
                         }
                     },
-                    onPickRecordingFolder = {
-                        callRecordingFolderLauncher.launch(
+                    onPickRecordingFolder = { targetPath ->
+                        val initialUri = if (!targetPath.isNullOrBlank()) {
+                            CallRecordingLocator.buildDocumentTreeInitialUri(targetPath)
+                        } else {
                             CallRecordingLocator.getSuggestedOemInitialUri()
-                        )
+                        }
+                        callRecordingFolderLauncher.launch(initialUri)
+                    },
+                    onSyncFolderStatus = {
+                        viewModel.syncRecordingFolderStatusToHost(context, callRecordingsTreeUri, clearRequest = false)
                     },
                     onToggleRemoteLocation = { enabled ->
                         if (enabled && !hasLocationPermission) {
@@ -1885,13 +1903,15 @@ private fun ClientSmartToolsTab(
     isTestingGps: Boolean,
     isAutoStartConfigured: Boolean,
     callRecordingsTreeUri: String?,
+    requestedRecordingFolderPath: String,
     onToggleOfflineFallback: (Boolean) -> Unit,
     onOpenNumberSheet: () -> Unit,
     onSelectSimSlot: (Int) -> Unit,
     onOpenQuotaSheet: () -> Unit,
     onSendTestFallbackSms: () -> Unit,
     onToggleCallForwarding: (Boolean) -> Unit,
-    onPickRecordingFolder: () -> Unit,
+    onPickRecordingFolder: (String?) -> Unit,
+    onSyncFolderStatus: () -> Unit,
     onToggleRemoteLocation: (Boolean) -> Unit,
     onOpenLocationKeywordSheet: () -> Unit,
     onTestGpsFix: () -> Unit,
@@ -1915,6 +1935,7 @@ private fun ClientSmartToolsTab(
         folderStatus = withContext(Dispatchers.IO) {
             CallRecordingLocator.inspectFolderStatus(context, callRecordingsTreeUri)
         }
+        onSyncFolderStatus()
     }
     Column(
         modifier = Modifier
@@ -2221,8 +2242,9 @@ private fun ClientSmartToolsTab(
                 // P2P Call Recording Folder (Zero DB Audio Storage)
                 val recStatus = folderStatus
                 val isFolderLinked = !callRecordingsTreeUri.isNullOrBlank()
-                val isFolderHealthy = isFolderLinked && (recStatus?.permissionValid != false) && (recStatus?.fileCount ?: 0) > 0
-                val folderNeedsAttention = isFolderLinked && recStatus != null && (!recStatus.permissionValid || recStatus.fileCount == 0)
+                val isRestrictedPath = isFolderLinked && CallRecordingLocator.isRestrictedAndroidDataUri(callRecordingsTreeUri)
+                val isFolderHealthy = isFolderLinked && !isRestrictedPath && (recStatus?.permissionValid != false) && (recStatus?.fileCount ?: 0) > 0
+                val folderNeedsAttention = isFolderLinked && (isRestrictedPath || (recStatus != null && (!recStatus.permissionValid || recStatus.fileCount == 0)))
                 val folderAccent = when {
                     isFolderHealthy -> EmeraldBright
                     folderNeedsAttention -> AmberWarning
@@ -2239,11 +2261,14 @@ private fun ClientSmartToolsTab(
                     else -> CyanTertiary.copy(alpha = 0.6f)
                 }
                 val folderBtnLabel = when {
-                    isFolderLinked && recStatus?.permissionValid == false -> "Re-link"
+                    isRestrictedPath || (isFolderLinked && recStatus?.permissionValid == false) -> "Re-link"
                     isFolderLinked -> "Change"
                     else -> "Link Folder"
                 }
                 val folderStatusText = when {
+                    isRestrictedPath -> {
+                        "Android blocks Android/data. In BCR → Settings → Output directory, switch to Recordings/Call, then tap Re-link."
+                    }
                     isFolderLinked && recStatus != null && !recStatus.permissionValid -> {
                         "Permission expired • Tap Re-link to restore P2P access"
                     }
@@ -2262,6 +2287,59 @@ private fun ClientSmartToolsTab(
                         "${CallRecordingLocator.getOemFolderHint()} — streams P2P in chunks, never stored in DB"
                     }
                 }
+                // Pending Host folder request banner (1-tap confirmation opens SAF directly inside requested folder)
+                if (requestedRecordingFolderPath.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = CyanTertiary.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, CyanTertiary.copy(alpha = 0.55f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                text = "Host requested folder: $requestedRecordingFolderPath",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = CyanTertiary
+                            )
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(
+                                text = "Tap below and choose \"Use this folder\" once to grant Android read access.",
+                                fontSize = 11.sp,
+                                color = TextSecondary
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Button(
+                                onClick = { onPickRecordingFolder(requestedRecordingFolderPath) },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = CyanTertiary,
+                                    contentColor = ObsidianBg
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("confirm_host_requested_folder_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FolderOpen,
+                                    contentDescription = "Open Requested Folder",
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Confirm \"$requestedRecordingFolderPath\"",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -2282,10 +2360,12 @@ private fun ClientSmartToolsTab(
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     OutlinedButton(
-                        onClick = onPickRecordingFolder,
+                        onClick = { onPickRecordingFolder(requestedRecordingFolderPath.ifBlank { null }) },
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, folderBorderColor),
-                        modifier = Modifier.testTag("link_call_recording_folder_button")
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("link_call_recording_folder_button")
                     ) {
                         Icon(
                             imageVector = Icons.Default.FolderOpen,

@@ -14,6 +14,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.abs
 
 data class LocalCallRecording(
@@ -30,6 +31,12 @@ data class FolderScanSummary(
     val permissionValid: Boolean,
     val fileCount: Int,
     val folderError: String? = null
+)
+
+data class RecordingFolderPreset(
+    val label: String,
+    val relativePath: String,
+    val note: String = ""
 )
 
 sealed class RecordingMatchResult {
@@ -103,6 +110,12 @@ object CallRecordingLocator {
         """(?<!\d)(\d{1,2})[-_.:](\d{2})[-_.:](\d{2})(?:\s*[-_.]?\s*(AM|PM)(?![A-Za-z]))?[-_ ](\d{2})[-_./](\d{2})[-_./](20\d{2})(?!\d)""",
         RegexOption.IGNORE_CASE
     )
+    // 0. BCR (Basic Call Recorder) ISO compact with optional fractional sec & TZ offset:
+    //    e.g. 20261227_210420.739+0530_IN_sim2_+918927408840_Babai❤️_.oga
+    private val REGEX_BCR_ISO = Regex(
+        """(?<!\d)(20\d{2})(\d{2})(\d{2})[_T-](\d{2})(\d{2})(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:?\d{2})?(?!\d)""",
+        RegexOption.IGNORE_CASE
+    )
     // 4. YYYYMMDD[-_ ]HHMMSS or YYYYMMDD[-_ ]HHMM (Xiaomi / Vivo / Cube ACR / Google Dialer)
     private val REGEX_YMD_COMPACT_SPLIT = Regex(
         """(?<!\d)(20\d{2})(\d{2})(\d{2})[-_T ](\d{2})(\d{2})(\d{2})?(?:\s*[-_.]?\s*(AM|PM)(?![A-Za-z]))?(?!\d)""",
@@ -158,7 +171,109 @@ object CallRecordingLocator {
             "huawei", "honor" -> "Huawei/Honor: pick Sounds → CallRecord"
             "asus" -> "Asus: pick CallRecordings"
             "tecno", "infinix", "itel" -> "Pick PhoneRecord or Recordings → Call"
-            else -> "Pick your phone's Call Recordings folder (Recordings/Call, MIUI/call_rec, etc.)"
+            else -> "Pick your Call Recordings folder (Recordings/Call, MIUI/call_rec; for BCR change Output directory from Android/data to Recordings/Call)"
+        }
+    }
+
+    private fun decodeUriSafe(raw: String): String {
+        return runCatching { Uri.decode(raw) }.getOrNull()
+            ?: runCatching {
+                java.net.URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8")
+            }.getOrNull()
+            ?: raw
+    }
+
+    /**
+     * Detects Android 11+ scoped-storage restricted SAF URIs like `Android/data/com.chiller3.bcr/files`
+     * where Android hides contents from third-party apps.
+     */
+    fun isRestrictedAndroidDataUri(treeUriString: String?): Boolean {
+        if (treeUriString.isNullOrBlank()) return false
+        val decoded = decodeUriSafe(treeUriString)
+        val lower = decoded.lowercase(Locale.US)
+        val rawLower = treeUriString.lowercase(Locale.US)
+        return lower.contains("android/data") ||
+            lower.contains("android/obb") ||
+            rawLower.contains("android%2fdata") ||
+            rawLower.contains("android%2fobb")
+    }
+
+    val FOLDER_PRESETS: List<RecordingFolderPreset> = listOf(
+        RecordingFolderPreset(
+            label = "BCR / Call",
+            relativePath = "Recordings/Call",
+            note = "In BCR → Settings → Output directory, pick Recordings/Call first (Android blocks Android/data)."
+        ),
+        RecordingFolderPreset(
+            label = "Xiaomi / MIUI",
+            relativePath = "MIUI/sound_recorder/call_rec",
+            note = "Default built-in Xiaomi / Redmi / POCO dialer folder."
+        ),
+        RecordingFolderPreset(
+            label = "Samsung",
+            relativePath = "Recordings/Call",
+            note = "Default Samsung One UI dialer folder."
+        ),
+        RecordingFolderPreset(
+            label = "OnePlus / OPPO",
+            relativePath = "Music/Recordings/Call Recordings",
+            note = "Default ColorOS / OxygenOS / ODialer folder."
+        ),
+        RecordingFolderPreset(
+            label = "Vivo / iQOO",
+            relativePath = "Record/Call",
+            note = "Default FuntouchOS / OriginOS dialer folder."
+        ),
+        RecordingFolderPreset(
+            label = "Cube ACR",
+            relativePath = "CubeCallRecorder/All",
+            note = "Default Cube ACR third-party recorder folder."
+        )
+    )
+
+    /**
+     * Normalizes a user-entered folder path into a safe relative path under internal storage
+     * (strips `/storage/emulated/0/`, leading/trailing slashes, backslashes, and `..` segments).
+     */
+    fun sanitizeRelativeFolderPath(raw: String): String {
+        val cleaned = raw.trim()
+            .replace('\\', '/')
+            .removePrefix("file://")
+            .replace(Regex("^/storage/emulated/\\d+/", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^/sdcard/", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^internal storage/", RegexOption.IGNORE_CASE), "")
+            .removePrefix("primary:")
+            .trim('/')
+
+        val safeSegments = cleaned.split('/')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != "." && it != ".." }
+        return safeSegments.joinToString("/")
+    }
+
+    /**
+     * Extracts a human-readable relative folder path (e.g. `Recordings/Call`) from a SAF tree URI string.
+     */
+    fun extractReadableFolderPath(treeUriString: String?): String {
+        if (treeUriString.isNullOrBlank()) return ""
+        val decoded = decodeUriSafe(treeUriString)
+        val treePart = decoded.substringAfter("/tree/", decoded)
+        return sanitizeRelativeFolderPath(treePart)
+    }
+
+    /**
+     * Builds an Android SAF initial URI so OpenDocumentTree opens directly inside [relativePath].
+     */
+    fun buildDocumentTreeInitialUri(relativePath: String): Uri? {
+        val safePath = sanitizeRelativeFolderPath(relativePath)
+        if (safePath.isBlank()) return getSuggestedOemInitialUri()
+        return try {
+            DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents",
+                "primary:$safePath"
+            )
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -649,12 +764,31 @@ object CallRecordingLocator {
             }
         }
 
-        fun tryBuild(year: Int, month: Int, day: Int, rawHour: Int, min: Int, sec: Int, amPm: String? = null): Long? {
+        fun resolveTimeZone(tzToken: String?): TimeZone {
+            if (tzToken.isNullOrBlank()) return TimeZone.getDefault()
+            if (tzToken.equals("Z", ignoreCase = true)) return TimeZone.getTimeZone("UTC")
+            val sign = if (tzToken.startsWith("-")) "-" else "+"
+            val digits = tzToken.drop(1).replace(":", "")
+            if (digits.length != 4) return TimeZone.getDefault()
+            return TimeZone.getTimeZone("GMT$sign${digits.substring(0, 2)}:${digits.substring(2, 4)}")
+        }
+
+        fun tryBuild(
+            year: Int,
+            month: Int,
+            day: Int,
+            rawHour: Int,
+            min: Int,
+            sec: Int,
+            amPm: String? = null,
+            millis: Int = 0,
+            tzToken: String? = null
+        ): Long? {
             val hour = adjustAmPm(rawHour, amPm) ?: return null
             if (year !in 2015..2099 || month !in 1..12 || day !in 1..31 || hour !in 0..23 || min !in 0..59 || sec !in 0..59) {
                 return null
             }
-            val cal = Calendar.getInstance().apply {
+            val cal = Calendar.getInstance(resolveTimeZone(tzToken)).apply {
                 isLenient = false
                 set(Calendar.YEAR, year)
                 set(Calendar.MONTH, month - 1)
@@ -662,7 +796,7 @@ object CallRecordingLocator {
                 set(Calendar.HOUR_OF_DAY, hour)
                 set(Calendar.MINUTE, min)
                 set(Calendar.SECOND, sec)
-                set(Calendar.MILLISECOND, 0)
+                set(Calendar.MILLISECOND, millis.coerceIn(0, 999))
             }
             return try {
                 val ms = cal.timeInMillis
@@ -671,6 +805,22 @@ object CallRecordingLocator {
             } catch (_: Exception) {
                 null
             }
+        }
+
+        // 0. BCR ISO-8601 compact with fractional seconds & timezone offset (e.g. 20261227_210420.739+0530)
+        REGEX_BCR_ISO.findAll(text).forEach { m ->
+            val fracRaw = m.groupValues[7]
+            val millis = if (fracRaw.isNotEmpty()) {
+                fracRaw.take(3).padEnd(3, '0').toIntOrNull() ?: 0
+            } else 0
+            val tzToken = m.groupValues[8].ifBlank { null }
+            val ts = tryBuild(
+                m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].toInt(),
+                m.groupValues[4].toInt(), m.groupValues[5].toInt(), m.groupValues[6].toInt(),
+                millis = millis,
+                tzToken = tzToken
+            )
+            if (ts != null) return ParsedTimestampResult(ts, text.removeRange(m.range))
         }
 
         // 1. YYYY-MM-DD HH:MM(:SS) [AM/PM]

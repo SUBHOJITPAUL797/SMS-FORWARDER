@@ -597,6 +597,23 @@ class SmsRepository(
         return firestoreSource.observeClientLink(hostCode, clientUid)
     }
 
+    suspend fun requestClientRecordingFolder(
+        hostCode: String,
+        clientUid: String,
+        folderPath: String
+    ): Result<Unit> {
+        return firestoreSource.requestClientRecordingFolder(hostCode, clientUid, folderPath)
+    }
+
+    suspend fun updateClientRecordingStatus(
+        hostCode: String,
+        clientUid: String,
+        statusData: Map<String, Any>,
+        clearRequest: Boolean = false
+    ): Result<Unit> {
+        return firestoreSource.updateClientRecordingStatus(hostCode, clientUid, statusData, clearRequest)
+    }
+
     suspend fun registerClientLink(hostCode: String): Result<Unit> {
         val clientUid = preferencesRepository.getOrCreateDeviceUid()
         val clientDeviceName = "${Build.MANUFACTURER} ${Build.MODEL}"

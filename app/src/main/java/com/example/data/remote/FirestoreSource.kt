@@ -409,6 +409,63 @@ class FirestoreSource(private val firestore: FirebaseFirestore) {
         }
     }
 
+    /**
+     * Sends a remote call-recordings folder path hint from Host to a specific Client device.
+     * The Client shows a 1-tap notification/banner to confirm Android SAF access to that exact folder.
+     */
+    suspend fun requestClientRecordingFolder(
+        hostCode: String,
+        clientUid: String,
+        folderPath: String
+    ): Result<Unit> {
+        return try {
+            val linkId = "${hostCode}__${clientUid}"
+            val payload = mapOf(
+                "requestedRecordingFolderPath" to folderPath.trim(),
+                "recordingFolderRequestedAt" to System.currentTimeMillis()
+            )
+            firestore.collection(COLLECTION_LINKS).document(linkId)
+                .set(payload, SetOptions.merge())
+                .await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error requesting recording folder for $clientUid", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Publishes live local recording folder health metadata (path, file count, permission status)
+     * from Client to Host so the Host immediately sees if a folder is empty, expired, or blocked.
+     */
+    suspend fun updateClientRecordingStatus(
+        hostCode: String,
+        clientUid: String,
+        statusData: Map<String, Any>,
+        clearRequest: Boolean = false
+    ): Result<Unit> {
+        return try {
+            val linkId = "${hostCode}__${clientUid}"
+            val docRef = firestore.collection(COLLECTION_LINKS).document(linkId)
+            val snap = docRef.get().await()
+            if (!snap.exists() || snap.getBoolean("active") == false) {
+                return Result.failure(Exception("Client link $linkId is inactive or missing"))
+            }
+            val updates = mutableMapOf<String, Any>(
+                "recordingFolderStatus" to statusData,
+                "lastSeenAt" to System.currentTimeMillis()
+            )
+            if (clearRequest) {
+                updates["requestedRecordingFolderPath"] = ""
+            }
+            docRef.set(updates, SetOptions.merge()).await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.w(TAG, "Error updating recording folder status for $clientUid", e)
+            Result.failure(e)
+        }
+    }
+
     suspend fun removePairingDoc(code: String) {
         try {
             firestore.collection(COLLECTION_PAIRINGS).document(code).delete().await()

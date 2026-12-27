@@ -711,4 +711,24 @@ class HostViewModel(
             }
         }
     }
+
+    /**
+     * Sends a target call-recording folder path hint to a Client device so it prompts
+     * the user with 1-tap SAF confirmation pre-navigated straight to that folder.
+     */
+    fun requestClientRecordingFolder(
+        clientUid: String,
+        folderPath: String,
+        onResult: (Boolean) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val code = _hostCode.value
+            if (code.isNotEmpty() && clientUid.isNotBlank() && folderPath.isNotBlank()) {
+                val res = smsRepository.requestClientRecordingFolder(code, clientUid, folderPath)
+                onResult(res.isSuccess)
+            } else {
+                onResult(false)
+            }
+        }
+    }
 }

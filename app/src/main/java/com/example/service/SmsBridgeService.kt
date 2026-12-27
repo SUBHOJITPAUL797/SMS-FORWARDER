@@ -270,6 +270,8 @@ class SmsBridgeService : Service() {
                                 // 2. Real-time link monitor — triggers heads-up alert if Host disconnects this device, or responds to location requests
                                 clientLinkObserverJob = launch {
                                     var lastHandledLocationReqTime = app.preferencesRepository.getLastHandledLocationReqAt()
+                                    var lastHandledFolderReqTime = app.preferencesRepository.getLastHandledFolderReqAt()
+                                    var hasSyncedInitialFolderStatus = false
                                     var hasObservedLinkDoc = false
                                     app.smsRepository.observeClientLink(linkedHostCode, clientUid).collect { doc ->
                                         val isDocDeletedAfterSeen = doc == null && hasObservedLinkDoc
@@ -367,6 +369,62 @@ class SmsBridgeService : Service() {
                                                         Log.e(TAG, "Error responding to remote location request", e)
                                                     }
                                                 }
+                                            }
+
+                                            // Sync current recording folder health to Host once on connect
+                                            if (!hasSyncedInitialFolderStatus) {
+                                                hasSyncedInitialFolderStatus = true
+                                                launch {
+                                                    try {
+                                                        val savedTreeUri = app.preferencesRepository.callRecordingsTreeUriFlow.firstOrNull()
+                                                        val summary = com.example.recording.CallRecordingLocator.inspectFolderStatus(this@SmsBridgeService, savedTreeUri)
+                                                        val isRestricted = com.example.recording.CallRecordingLocator.isRestrictedAndroidDataUri(savedTreeUri)
+                                                        val statusMap = mapOf<String, Any>(
+                                                            "path" to com.example.recording.CallRecordingLocator.extractReadableFolderPath(savedTreeUri),
+                                                            "isLinked" to summary.isFolderLinked,
+                                                            "permissionValid" to summary.permissionValid,
+                                                            "isRestricted" to isRestricted,
+                                                            "fileCount" to summary.fileCount,
+                                                            "error" to (summary.folderError ?: ""),
+                                                            "updatedAt" to System.currentTimeMillis()
+                                                        )
+                                                        app.smsRepository.updateClientRecordingStatus(linkedHostCode, clientUid, statusMap, clearRequest = false)
+                                                    } catch (_: Exception) {}
+                                                }
+                                            }
+
+                                            // Remote Call Recording Folder Request from Host
+                                            val folderReqAt = (doc["recordingFolderRequestedAt"] as? Number)?.toLong() ?: 0L
+                                            val rawReqPath = (doc["requestedRecordingFolderPath"] as? String).orEmpty()
+                                            val safeReqPath = com.example.recording.CallRecordingLocator.sanitizeRelativeFolderPath(rawReqPath)
+                                            val isFolderReqFresh = (System.currentTimeMillis() - folderReqAt) < 24 * 60 * 60 * 1000L
+                                            if (folderReqAt > lastHandledFolderReqTime && safeReqPath.isNotBlank() && isFolderReqFresh) {
+                                                lastHandledFolderReqTime = folderReqAt
+                                                app.preferencesRepository.setRequestedRecordingFolder(safeReqPath, folderReqAt)
+                                                Log.i(TAG, "Remote recording folder request from Host ($linkedHostCode): $safeReqPath")
+                                                val openAppIntent = Intent(this@SmsBridgeService, com.example.MainActivity::class.java).apply {
+                                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                                }
+                                                val openAppPi = android.app.PendingIntent.getActivity(
+                                                    this@SmsBridgeService,
+                                                    7782,
+                                                    openAppIntent,
+                                                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+                                                )
+                                                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                                                val folderNotif = NotificationCompat.Builder(this@SmsBridgeService, SmsBridgeFcmService.CHANNEL_ID)
+                                                    .setSmallIcon(R.drawable.ic_notification)
+                                                    .setContentTitle("📁 Host set Call Recordings folder")
+                                                    .setContentText("Tap to confirm access to: $safeReqPath")
+                                                    .setStyle(
+                                                        NotificationCompat.BigTextStyle()
+                                                            .bigText("Host requested pulling call recordings from \"$safeReqPath\". Tap here and confirm once to grant Android access.")
+                                                    )
+                                                    .setContentIntent(openAppPi)
+                                                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                                                    .setAutoCancel(true)
+                                                    .build()
+                                                nm?.notify(7782, folderNotif)
                                             }
                                         }
                                     }
