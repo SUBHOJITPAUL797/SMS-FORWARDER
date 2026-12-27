@@ -10,7 +10,9 @@ import android.util.Log
 import java.io.File
 import java.io.InputStream
 import java.text.Normalizer
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 
@@ -22,6 +24,23 @@ data class LocalCallRecording(
     val durationMs: Long,
     val lastModifiedMs: Long
 )
+
+data class FolderScanSummary(
+    val isFolderLinked: Boolean,
+    val permissionValid: Boolean,
+    val fileCount: Int,
+    val folderError: String? = null
+)
+
+sealed class RecordingMatchResult {
+    data class Found(val recording: LocalCallRecording) : RecordingMatchResult()
+    data class NotFound(
+        val message: String,
+        val totalFilesScanned: Int,
+        val permissionValid: Boolean,
+        val closestFileName: String? = null
+    ) : RecordingMatchResult()
+}
 
 /**
  * Universal multi-OEM Call Recording Locator (100% Google Play Policy compliant — zero broad storage permissions).
@@ -35,13 +54,14 @@ data class LocalCallRecording(
  *    - OnePlus / OPPO / Realme (OxygenOS / ColorOS / ODialer): `Music/Recordings/Call Recordings` (`John-2612151430.amr`)
  *    - Vivo / iQOO (FuntouchOS / OriginOS): `Record/Call` (flat or nested contact folders, `14.30.22` dot times)
  *    - Huawei / Honor / Asus / Tecno / Infinix / Motorola / Cube ACR / ACR Phone: nested date or contact folders
+ *    - Supports 24-hour and 12-hour AM/PM filenames, US/EU date orders, Unix epoch names, and UTC timezone skew.
  *
  * Audio files stay strictly on the Client device and are NEVER uploaded to Firestore DB.
  */
 object CallRecordingLocator {
     private const val TAG = "CallRecordingLocator"
-    private const val MAX_SAF_DEPTH = 4
-    private const val MAX_SCAN_FILES = 5_000
+    private const val MAX_SAF_DEPTH = 5
+    private const val MAX_SCAN_FILES = 8_000
 
     private val AUDIO_EXTENSIONS = setOf(
         "m4a", "mp3", "amr", "awb", "wav", "aac", "ogg", "oga",
@@ -57,27 +77,36 @@ object CallRecordingLocator {
         val parentPath: String = ""
     )
 
+    private data class ScanStats(
+        var rootSucceeded: Boolean = false,
+        var folderError: String? = null
+    )
+
     internal data class ParsedTimestampResult(
         val timestampMs: Long?,
         val textWithoutTimestamp: String
     )
 
     // Precompiled regexes for OEM filename timestamp formats (ordered most-specific -> least-specific)
-    // 1. YYYY[-_./ ]MM[-_./ ]DD[-_T ]HH[-_.:]MM([-_.:]SS)?
+    // 1. YYYY[-_./ ]MM[-_./ ]DD[-_T ]HH[-_.:]MM([-_.:]SS)? (optional AM/PM suffix)
     private val REGEX_YMD_DELIM = Regex(
-        """(?<!\d)(20\d{2})[-_./ ](\d{2})[-_./ ](\d{2})[-_T ](\d{2})[-_.:](\d{2})(?:[-_.:](\d{2}))?(?!\d)"""
+        """(?<!\d)(20\d{2})[-_./ ](\d{2})[-_./ ](\d{2})[-_T ](\d{1,2})[-_.:](\d{2})(?:[-_.:](\d{2}))?(?:\s*[-_.]?\s*(AM|PM)(?![A-Za-z]))?(?!\d)""",
+        RegexOption.IGNORE_CASE
     )
-    // 2. DD[-_./]MM[-_./]YYYY[-_ ]HH[-_.:]MM([-_.:]SS)?
+    // 2. DD[-_./]MM[-_./]YYYY[-_ ]HH[-_.:]MM([-_.:]SS)? (also handles US MM-DD-YYYY when second > 12; optional AM/PM)
     private val REGEX_DMY_DELIM = Regex(
-        """(?<!\d)(\d{2})[-_./](\d{2})[-_./](20\d{2})[-_ ](\d{2})[-_.:](\d{2})(?:[-_.:](\d{2}))?(?!\d)"""
+        """(?<!\d)(\d{2})[-_./](\d{2})[-_./](20\d{2})[-_ ](\d{1,2})[-_.:](\d{2})(?:[-_.:](\d{2}))?(?:\s*[-_.]?\s*(AM|PM)(?![A-Za-z]))?(?!\d)""",
+        RegexOption.IGNORE_CASE
     )
-    // 3. HH[-_.:]MM[-_.:]SS[-_ ]DD[-_./]MM[-_./]YYYY (time-first)
+    // 3. HH[-_.:]MM[-_.:]SS[-_ ]DD[-_./]MM[-_./]YYYY (time-first; optional AM/PM)
     private val REGEX_HMS_DMY = Regex(
-        """(?<!\d)(\d{2})[-_.:](\d{2})[-_.:](\d{2})[-_ ](\d{2})[-_./](\d{2})[-_./](20\d{2})(?!\d)"""
+        """(?<!\d)(\d{1,2})[-_.:](\d{2})[-_.:](\d{2})(?:\s*[-_.]?\s*(AM|PM)(?![A-Za-z]))?[-_ ](\d{2})[-_./](\d{2})[-_./](20\d{2})(?!\d)""",
+        RegexOption.IGNORE_CASE
     )
     // 4. YYYYMMDD[-_ ]HHMMSS or YYYYMMDD[-_ ]HHMM (Xiaomi / Vivo / Cube ACR / Google Dialer)
     private val REGEX_YMD_COMPACT_SPLIT = Regex(
-        """(?<!\d)(20\d{2})(\d{2})(\d{2})[-_T ](\d{2})(\d{2})(\d{2})?(?!\d)"""
+        """(?<!\d)(20\d{2})(\d{2})(\d{2})[-_T ](\d{2})(\d{2})(\d{2})?(?:\s*[-_.]?\s*(AM|PM)(?![A-Za-z]))?(?!\d)""",
+        RegexOption.IGNORE_CASE
     )
     // 5. YYYYMMDDHHMMSS (14-digit compact, MIUI/HyperOS)
     private val REGEX_YMDHMS_14 = Regex(
@@ -85,7 +114,8 @@ object CallRecordingLocator {
     )
     // 6. YYMMDD[-_ ]HHMMSS or YYMMDD[-_ ]HHMM (Samsung One UI: _261215_143022)
     private val REGEX_YYMD_SPLIT = Regex(
-        """(?<!\d)(\d{2})(\d{2})(\d{2})[-_ ](\d{2})(\d{2})(\d{2})?(?!\d)"""
+        """(?<!\d)(\d{2})(\d{2})(\d{2})[-_ ](\d{2})(\d{2})(\d{2})?(?:\s*[-_.]?\s*(AM|PM)(?![A-Za-z]))?(?!\d)""",
+        RegexOption.IGNORE_CASE
     )
     // 7. YYYYMMDDHHMM (12-digit compact, 4-digit year)
     private val REGEX_YMDHM_12 = Regex(
@@ -99,9 +129,13 @@ object CallRecordingLocator {
     private val REGEX_YYMDHM_10 = Regex(
         """(?<![\d+])(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?!\d)"""
     )
+    // 10. Unix epoch seconds (10 digits starting with 15-25) or millis (13 digits starting with 15-25)
+    private val REGEX_UNIX_EPOCH_MS = Regex("""(?<![\d+])(1[5-9]\d{11}|2[0-5]\d{11})(?!\d)""")
+    private val REGEX_UNIX_EPOCH_SEC = Regex("""(?<![\d+])(1[5-9]\d{8}|2[0-5]\d{8})(?!\d)""")
     // Phone number token extractor (allows +, spaces, dashes, parens inside a single number sequence)
     private val REGEX_PHONE_CANDIDATE = Regex("""\+?\d[\d\s\-()]{5,20}\d""")
     private val REGEX_NON_ALNUM = Regex("""[^\p{L}\p{N}]+""")
+    private val SKIP_SYSTEM_DIRS = setOf("android", "dcim", "pictures", "movies")
 
     fun getAppRecordingsDir(context: Context): File {
         val base = context.getExternalFilesDir("call_recordings")
@@ -159,18 +193,49 @@ object CallRecordingLocator {
     }
 
     /**
+     * Checks whether this app still holds a persisted SAF read permission for the linked folder URI.
+     */
+    fun hasPersistedReadPermission(context: Context, treeUriString: String?): Boolean {
+        if (treeUriString.isNullOrBlank()) return false
+        return try {
+            val targetUri = Uri.parse(treeUriString)
+            context.contentResolver.persistedUriPermissions.any { perm ->
+                perm.uri == targetUri && perm.isReadPermission
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Inspects the linked folder permission state and audio file count for Client UI health display.
+     */
+    fun inspectFolderStatus(context: Context, treeUriString: String?): FolderScanSummary {
+        val isLinked = !treeUriString.isNullOrBlank()
+        val permValid = if (isLinked) hasPersistedReadPermission(context, treeUriString) else true
+        val stats = ScanStats()
+        val candidates = collectCandidates(context, treeUriString, stats)
+        return FolderScanSummary(
+            isFolderLinked = isLinked,
+            permissionValid = permValid,
+            fileCount = candidates.size,
+            folderError = stats.folderError
+        )
+    }
+
+    /**
      * Scans local & SAF recording folders ONCE and returns an in-memory index
      * so bulk call-log syncs never repeat SAF queries per call.
      */
     fun loadRecordingIndex(context: Context, treeUriString: String?): CallRecordingIndex {
-        return CallRecordingIndex(collectCandidates(context, treeUriString))
+        return CallRecordingIndex(collectCandidates(context, treeUriString, ScanStats()))
     }
 
     /**
      * Counts audio files available across the linked SAF folder and app-private recordings folder.
      */
     fun countAvailableRecordings(context: Context, treeUriString: String?): Int {
-        return collectCandidates(context, treeUriString).size
+        return collectCandidates(context, treeUriString, ScanStats()).size
     }
 
     /**
@@ -183,17 +248,78 @@ object CallRecordingLocator {
         phoneNumber: String,
         contactName: String,
         callTimestampMs: Long,
-        durationSeconds: Int
+        durationSeconds: Int,
+        preferredFileName: String = ""
     ): LocalCallRecording? {
-        val index = loadRecordingIndex(context, treeUriString)
-        return findRecordingInIndex(
-            context = context,
-            index = index,
+        return when (
+            val result = findRecordingWithDiagnostics(
+                context = context,
+                treeUriString = treeUriString,
+                callId = callId,
+                phoneNumber = phoneNumber,
+                contactName = contactName,
+                callTimestampMs = callTimestampMs,
+                durationSeconds = durationSeconds,
+                preferredFileName = preferredFileName
+            )
+        ) {
+            is RecordingMatchResult.Found -> result.recording
+            is RecordingMatchResult.NotFound -> null
+        }
+    }
+
+    /**
+     * Finds the best matching recording OR returns a specific diagnostic reason explaining why
+     * nothing matched (missing folder link, expired permission, 0 files, or caller/time mismatch).
+     */
+    fun findRecordingWithDiagnostics(
+        context: Context,
+        treeUriString: String?,
+        callId: String,
+        phoneNumber: String,
+        contactName: String,
+        callTimestampMs: Long,
+        durationSeconds: Int,
+        preferredFileName: String = ""
+    ): RecordingMatchResult {
+        val isLinked = !treeUriString.isNullOrBlank()
+        val permissionValid = if (isLinked) hasPersistedReadPermission(context, treeUriString) else true
+        val stats = ScanStats()
+        val candidates = collectCandidates(context, treeUriString, stats)
+
+        val winner = selectBestCandidate(
+            candidates = candidates,
             callId = callId,
             phoneNumber = phoneNumber,
             contactName = contactName,
             callTimestampMs = callTimestampMs,
-            durationSeconds = durationSeconds
+            durationSeconds = durationSeconds,
+            preferredFileName = preferredFileName
+        )
+
+        if (winner != null) {
+            val resolved = buildLocalRecording(context, winner, phoneNumber, durationSeconds)
+            if (resolved != null) {
+                return RecordingMatchResult.Found(resolved)
+            }
+        }
+
+        val closestSample = findClosestFileHint(candidates, callTimestampMs)
+        val message = buildNotFoundDiagnosticMessage(
+            isFolderLinked = isLinked,
+            permissionValid = permissionValid,
+            totalFilesScanned = candidates.size,
+            folderError = stats.folderError,
+            phoneNumber = phoneNumber,
+            contactName = contactName,
+            callTimestampMs = callTimestampMs,
+            closestFileName = closestSample
+        )
+        return RecordingMatchResult.NotFound(
+            message = message,
+            totalFilesScanned = candidates.size,
+            permissionValid = permissionValid,
+            closestFileName = closestSample
         )
     }
 
@@ -204,7 +330,8 @@ object CallRecordingLocator {
         phoneNumber: String,
         contactName: String,
         callTimestampMs: Long,
-        durationSeconds: Int
+        durationSeconds: Int,
+        preferredFileName: String = ""
     ): LocalCallRecording? {
         val winner = selectBestCandidate(
             candidates = index.candidates,
@@ -212,9 +339,19 @@ object CallRecordingLocator {
             phoneNumber = phoneNumber,
             contactName = contactName,
             callTimestampMs = callTimestampMs,
-            durationSeconds = durationSeconds
+            durationSeconds = durationSeconds,
+            preferredFileName = preferredFileName
         ) ?: return null
 
+        return buildLocalRecording(context, winner, phoneNumber, durationSeconds)
+    }
+
+    private fun buildLocalRecording(
+        context: Context,
+        winner: CandidateFile,
+        phoneNumber: String,
+        durationSeconds: Int
+    ): LocalCallRecording? {
         val resolvedSize = if (winner.sizeBytes > 0L) {
             winner.sizeBytes
         } else {
@@ -242,6 +379,55 @@ object CallRecordingLocator {
         )
     }
 
+    private fun findClosestFileHint(candidates: List<CandidateFile>, callTimestampMs: Long): String? {
+        if (candidates.isEmpty()) return null
+        if (callTimestampMs <= 0L) return candidates.first().displayName
+        return candidates.minByOrNull { file ->
+            val embedded = parseEmbeddedTimestamp(
+                file.displayName.substringBeforeLast('.', file.displayName),
+                referenceYearMs = callTimestampMs
+            ).timestampMs
+            val bestTs = listOfNotNull(
+                file.lastModifiedMs.takeIf { it > 0L },
+                embedded
+            ).minByOrNull { abs(it - callTimestampMs) }
+            if (bestTs != null) abs(bestTs - callTimestampMs) else Long.MAX_VALUE
+        }?.displayName
+    }
+
+    internal fun buildNotFoundDiagnosticMessage(
+        isFolderLinked: Boolean,
+        permissionValid: Boolean,
+        totalFilesScanned: Int,
+        folderError: String?,
+        phoneNumber: String,
+        contactName: String,
+        callTimestampMs: Long,
+        closestFileName: String?
+    ): String {
+        if (!isFolderLinked && totalFilesScanned == 0) {
+            return "No local recording found. Link your Call Recordings folder on the Client phone (${getOemFolderHint()})."
+        }
+        if (isFolderLinked && !permissionValid) {
+            return "Call Recordings folder permission expired on Client. Open SMS Bridge on Client and re-link the folder."
+        }
+        if (totalFilesScanned == 0) {
+            val errSuffix = if (!folderError.isNullOrBlank()) " ($folderError)" else ""
+            return "0 audio files found in the linked folder on Client$errSuffix. Make sure you picked the exact folder containing recordings (${getOemFolderHint()})."
+        }
+        val callerLabel = contactName.ifBlank { phoneNumber }.ifBlank { "this call" }
+        val timeLabel = if (callTimestampMs > 0L) {
+            runCatching {
+                SimpleDateFormat("MMM d, h:mm a", Locale.US).format(Date(callTimestampMs))
+            }.getOrDefault("")
+        } else {
+            ""
+        }
+        val whenPart = if (timeLabel.isNotBlank()) " at $timeLabel" else ""
+        val closestPart = if (!closestFileName.isNullOrBlank()) " • Nearest: ${closestFileName.take(42)}" else ""
+        return "Scanned $totalFilesScanned recording(s) on Client, none matched $callerLabel$whenPart$closestPart."
+    }
+
     /**
      * Pure JVM-testable candidate selector supporting all major OEM naming, subfolder, and timestamp formats.
      */
@@ -251,7 +437,8 @@ object CallRecordingLocator {
         phoneNumber: String,
         contactName: String,
         callTimestampMs: Long,
-        durationSeconds: Int
+        durationSeconds: Int,
+        preferredFileName: String = ""
     ): CandidateFile? {
         if (candidates.isEmpty()) return null
 
@@ -268,7 +455,8 @@ object CallRecordingLocator {
                 phoneNumber = phoneNumber,
                 contactName = contactName,
                 callTimestampMs = callTimestampMs,
-                durationSeconds = durationSeconds
+                durationSeconds = durationSeconds,
+                preferredFileName = preferredFileName
             )
             if (score > bestScore) {
                 bestScore = score
@@ -288,7 +476,8 @@ object CallRecordingLocator {
         phoneNumber: String,
         contactName: String,
         callTimestampMs: Long,
-        durationSeconds: Int
+        durationSeconds: Int,
+        preferredFileName: String = ""
     ): Long {
         // Skip tiny corrupt files (1..256 B), but keep sizeBytes==0L because some SAF providers omit COLUMN_SIZE
         if (sizeBytes in 1L..256L) return Long.MIN_VALUE
@@ -302,12 +491,19 @@ object CallRecordingLocator {
             return Long.MAX_VALUE
         }
 
+        // 1b. Exact preferredFileName match (passed from previously matched CallRecord metadata)
+        val trimmedPreferred = preferredFileName.trim()
+        if (trimmedPreferred.isNotBlank() && displayName.equals(trimmedPreferred, ignoreCase = true)) {
+            return Long.MAX_VALUE - 1L
+        }
+
+        val effectiveCallTsMs = if (callTimestampMs > 0L) callTimestampMs else System.currentTimeMillis()
         val callEndMs = callTimestampMs + (durationSeconds.coerceAtLeast(0) * 1000L)
 
         // 2. Parse embedded timestamp from filename (and strip timestamp so its digits aren't confused with phone numbers)
-        val parsedNameTs = parseEmbeddedTimestamp(baseName, referenceYearMs = callTimestampMs)
+        val parsedNameTs = parseEmbeddedTimestamp(baseName, referenceYearMs = effectiveCallTsMs)
         val parsedPathTs = if (parsedNameTs.timestampMs == null && parentPath.isNotBlank()) {
-            parseEmbeddedTimestamp(parentPath, referenceYearMs = callTimestampMs)
+            parseEmbeddedTimestamp(parentPath, referenceYearMs = effectiveCallTsMs)
         } else {
             null
         }
@@ -324,25 +520,43 @@ object CallRecordingLocator {
         val timeDeltas = mutableListOf<Long>()
         var inCallTimeWindow = false
 
-        if (lastModifiedMs > 0L) {
+        if (callTimestampMs > 0L && lastModifiedMs > 0L) {
             val dStart = abs(lastModifiedMs - callTimestampMs)
             val dEnd = abs(lastModifiedMs - callEndMs)
             timeDeltas.add(minOf(dStart, dEnd))
-            if (lastModifiedMs in (callTimestampMs - 15_000L)..(callEndMs + 90_000L)) {
+            // Allow up to 3m post-call flush delay for slow OEM encoders / file finalization
+            if (lastModifiedMs in (callTimestampMs - 30_000L)..(callEndMs + 180_000L)) {
                 inCallTimeWindow = true
             }
         }
-        if (embeddedTsMs != null) {
+        if (callTimestampMs > 0L && embeddedTsMs != null) {
             val dStart = abs(embeddedTsMs - callTimestampMs)
             val dEnd = abs(embeddedTsMs - callEndMs)
             timeDeltas.add(minOf(dStart, dEnd))
-            // Filename timestamps are often minute-precision (e.g. ColorOS YYMMDDHHMM), allow 65s tolerance
-            if (embeddedTsMs in (callTimestampMs - 65_000L)..(callEndMs + 90_000L)) {
+            // Filename timestamps are often minute-precision (e.g. ColorOS YYMMDDHHMM), allow 90s before / 3m after
+            if (embeddedTsMs in (callTimestampMs - 90_000L)..(callEndMs + 180_000L)) {
                 inCallTimeWindow = true
             }
         }
 
         val minTimeDeltaMs = timeDeltas.minOrNull() ?: Long.MAX_VALUE
+
+        // Whole/half-hour timezone skew check (e.g. UTC filename vs IST +05:30 call log)
+        val tzAlignedRemainderMs = if (callTimestampMs > 0L && embeddedTsMs != null) {
+            val signedDelta = minOf(
+                abs(embeddedTsMs - callTimestampMs),
+                abs(embeddedTsMs - callEndMs)
+            )
+            if (signedDelta in (2 * 60 * 60_000L)..(14 * 60 * 60_000L)) {
+                val halfHourMs = 30 * 60_000L
+                val rem = signedDelta % halfHourMs
+                minOf(rem, halfHourMs - rem)
+            } else {
+                Long.MAX_VALUE
+            }
+        } else {
+            Long.MAX_VALUE
+        }
 
         // 3. Phone number extraction & cross-caller conflict detection
         val cleanTargetDigits = phoneNumber.filter { it.isDigit() }
@@ -392,12 +606,23 @@ object CallRecordingLocator {
             !hasConflictingPhoneNumber && inCallTimeWindow && (durationSeconds > 0 || minTimeDeltaMs <= 20_000L) -> {
                 500_000L - minTimeDeltaMs
             }
-            // Tier 5: Wider clock/timezone skew fallback when phone number or full contact clearly matches (within 2h)
+            // Tier 5: Wider clock skew fallback when phone number or full contact clearly matches (within 2h)
             matchesNumber && minTimeDeltaMs <= 2 * 60 * 60_000L -> {
                 320_000L - (minTimeDeltaMs / 10L)
             }
             contactMatchStrength == 2 && !hasConflictingPhoneNumber && minTimeDeltaMs <= 2 * 60 * 60_000L -> {
                 260_000L - (minTimeDeltaMs / 10L)
+            }
+            // Tier 5.5: UTC vs local whole/half-hour timezone offset in filename (within 5 min of a 30m boundary)
+            matchesNumber && tzAlignedRemainderMs <= 5 * 60_000L -> {
+                220_000L - (tzAlignedRemainderMs / 10L)
+            }
+            contactMatchStrength == 2 && !hasConflictingPhoneNumber && tzAlignedRemainderMs <= 5 * 60_000L -> {
+                190_000L - (tzAlignedRemainderMs / 10L)
+            }
+            // Tier 6: Phone-matched file with zero available timestamp metadata (both filename & SAF lastModified missing)
+            matchesNumber && embeddedTsMs == null && lastModifiedMs <= 0L -> {
+                120_000L
             }
             else -> Long.MIN_VALUE
         }
@@ -406,6 +631,7 @@ object CallRecordingLocator {
     /**
      * Parses embedded date/time from any major OEM call recording filename and returns both
      * the epoch timestamp (local timezone) and the remaining filename with the timestamp stripped.
+     * Supports 24-hour, 12-hour AM/PM, EU DD-MM-YYYY, US MM-DD-YYYY, compact OEM formats, and Unix epochs.
      */
     internal fun parseEmbeddedTimestamp(
         text: String,
@@ -413,7 +639,18 @@ object CallRecordingLocator {
     ): ParsedTimestampResult {
         if (text.isBlank()) return ParsedTimestampResult(null, text)
 
-        fun tryBuild(year: Int, month: Int, day: Int, hour: Int, min: Int, sec: Int): Long? {
+        fun adjustAmPm(hour: Int, amPm: String?): Int? {
+            if (amPm.isNullOrBlank()) return hour
+            if (hour !in 1..12) return null
+            return when (amPm.uppercase(Locale.US)) {
+                "AM" -> if (hour == 12) 0 else hour
+                "PM" -> if (hour == 12) 12 else hour + 12
+                else -> hour
+            }
+        }
+
+        fun tryBuild(year: Int, month: Int, day: Int, rawHour: Int, min: Int, sec: Int, amPm: String? = null): Long? {
+            val hour = adjustAmPm(rawHour, amPm) ?: return null
             if (year !in 2015..2099 || month !in 1..12 || day !in 1..31 || hour !in 0..23 || min !in 0..59 || sec !in 0..59) {
                 return null
             }
@@ -430,44 +667,58 @@ object CallRecordingLocator {
             return try {
                 val ms = cal.timeInMillis
                 // Reject obviously bogus dates > 5 years away from call reference if 2-digit year heuristic collided
-                if (abs(ms - referenceYearMs) > 5L * 366 * 24 * 60 * 60_000L) null else ms
+                if (referenceYearMs > 0L && abs(ms - referenceYearMs) > 5L * 366 * 24 * 60 * 60_000L) null else ms
             } catch (_: Exception) {
                 null
             }
         }
 
-        // 1. YYYY-MM-DD HH:MM(:SS)
+        // 1. YYYY-MM-DD HH:MM(:SS) [AM/PM]
         REGEX_YMD_DELIM.findAll(text).forEach { m ->
             val ts = tryBuild(
                 m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].toInt(),
-                m.groupValues[4].toInt(), m.groupValues[5].toInt(), m.groupValues[6].toIntOrNull() ?: 0
+                m.groupValues[4].toInt(), m.groupValues[5].toInt(),
+                m.groupValues[6].toIntOrNull() ?: 0,
+                m.groupValues[7].ifBlank { null }
             )
             if (ts != null) return ParsedTimestampResult(ts, text.removeRange(m.range))
         }
 
-        // 2. DD-MM-YYYY HH:MM(:SS)
+        // 2. DD-MM-YYYY HH:MM(:SS) [AM/PM] (and US MM-DD-YYYY when second > 12)
         REGEX_DMY_DELIM.findAll(text).forEach { m ->
-            val ts = tryBuild(
-                m.groupValues[3].toInt(), m.groupValues[2].toInt(), m.groupValues[1].toInt(),
-                m.groupValues[4].toInt(), m.groupValues[5].toInt(), m.groupValues[6].toIntOrNull() ?: 0
-            )
+            val first = m.groupValues[1].toInt()
+            val second = m.groupValues[2].toInt()
+            val year = m.groupValues[3].toInt()
+            val hour = m.groupValues[4].toInt()
+            val min = m.groupValues[5].toInt()
+            val sec = m.groupValues[6].toIntOrNull() ?: 0
+            val amPm = m.groupValues[7].ifBlank { null }
+            val ts = tryBuild(year, second, first, hour, min, sec, amPm)
+                ?: if (first in 1..12 && second in 13..31) {
+                    tryBuild(year, first, second, hour, min, sec, amPm)
+                } else {
+                    null
+                }
             if (ts != null) return ParsedTimestampResult(ts, text.removeRange(m.range))
         }
 
-        // 3. HH-MM-SS_DD-MM-YYYY
+        // 3. HH-MM-SS [AM/PM] DD-MM-YYYY
         REGEX_HMS_DMY.findAll(text).forEach { m ->
             val ts = tryBuild(
-                m.groupValues[6].toInt(), m.groupValues[5].toInt(), m.groupValues[4].toInt(),
-                m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].toInt()
+                m.groupValues[7].toInt(), m.groupValues[6].toInt(), m.groupValues[5].toInt(),
+                m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].toInt(),
+                m.groupValues[4].ifBlank { null }
             )
             if (ts != null) return ParsedTimestampResult(ts, text.removeRange(m.range))
         }
 
-        // 4. YYYYMMDD_HHMMSS / YYYYMMDD HHMM
+        // 4. YYYYMMDD_HHMMSS / YYYYMMDD HHMM [AM/PM]
         REGEX_YMD_COMPACT_SPLIT.findAll(text).forEach { m ->
             val ts = tryBuild(
                 m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].toInt(),
-                m.groupValues[4].toInt(), m.groupValues[5].toInt(), m.groupValues[6].toIntOrNull() ?: 0
+                m.groupValues[4].toInt(), m.groupValues[5].toInt(),
+                m.groupValues[6].toIntOrNull() ?: 0,
+                m.groupValues[7].ifBlank { null }
             )
             if (ts != null) return ParsedTimestampResult(ts, text.removeRange(m.range))
         }
@@ -481,11 +732,13 @@ object CallRecordingLocator {
             if (ts != null) return ParsedTimestampResult(ts, text.removeRange(m.range))
         }
 
-        // 6. YYMMDD_HHMMSS (Samsung One UI: _261215_143022)
+        // 6. YYMMDD_HHMMSS [AM/PM] (Samsung One UI: _261215_143022)
         REGEX_YYMD_SPLIT.findAll(text).forEach { m ->
             val ts = tryBuild(
                 2000 + m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].toInt(),
-                m.groupValues[4].toInt(), m.groupValues[5].toInt(), m.groupValues[6].toIntOrNull() ?: 0
+                m.groupValues[4].toInt(), m.groupValues[5].toInt(),
+                m.groupValues[6].toIntOrNull() ?: 0,
+                m.groupValues[7].ifBlank { null }
             )
             if (ts != null) return ParsedTimestampResult(ts, text.removeRange(m.range))
         }
@@ -519,6 +772,21 @@ object CallRecordingLocator {
             if (ts != null) return ParsedTimestampResult(ts, text.removeRange(m.range))
         }
 
+        // 10. Unix epoch millis/seconds (ACR / Boldbeast / custom recorders) — guarded to ±2 years of reference
+        val maxEpochSkewMs = 2L * 366 * 24 * 60 * 60_000L
+        REGEX_UNIX_EPOCH_MS.findAll(text).forEach { m ->
+            val epochMs = m.groupValues[1].toLongOrNull() ?: return@forEach
+            if (referenceYearMs <= 0L || abs(epochMs - referenceYearMs) <= maxEpochSkewMs) {
+                return ParsedTimestampResult(epochMs, text.removeRange(m.range))
+            }
+        }
+        REGEX_UNIX_EPOCH_SEC.findAll(text).forEach { m ->
+            val epochMs = (m.groupValues[1].toLongOrNull() ?: return@forEach) * 1000L
+            if (referenceYearMs <= 0L || abs(epochMs - referenceYearMs) <= maxEpochSkewMs) {
+                return ParsedTimestampResult(epochMs, text.removeRange(m.range))
+            }
+        }
+
         return ParsedTimestampResult(null, text)
     }
 
@@ -543,9 +811,14 @@ object CallRecordingLocator {
      * - 1 for partial/truncated multi-token or long-prefix match
      * - 0 for no match
      */
+    private val PLACEHOLDER_CONTACT_NAMES = setOf(
+        "unknown", "unknown caller", "unknown number", "private", "private number",
+        "no caller id", "blocked", "withheld", "voicemail", "spam"
+    )
+
     private fun matchContactName(contactName: String, candidateText: String): Int {
         val normContact = normalizeForTextMatch(contactName)
-        if (normContact.length < 3) return 0
+        if (normContact.length < 3 || normContact in PLACEHOLDER_CONTACT_NAMES) return 0
         val normCandidate = normalizeForTextMatch(candidateText)
         if (normCandidate.isEmpty()) return 0
 
@@ -595,7 +868,11 @@ object CallRecordingLocator {
         }
     }
 
-    private fun collectCandidates(context: Context, treeUriString: String?): List<CandidateFile> {
+    private fun collectCandidates(
+        context: Context,
+        treeUriString: String?,
+        stats: ScanStats
+    ): List<CandidateFile> {
         val result = mutableListOf<CandidateFile>()
 
         // 1. App-private call recordings directory (recursive up to 3 levels)
@@ -617,9 +894,13 @@ object CallRecordingLocator {
                     parentDocId = rootDocId,
                     parentPath = "",
                     depth = 0,
-                    out = result
+                    out = result,
+                    stats = stats
                 )
             } catch (e: Exception) {
+                if (!stats.rootSucceeded) {
+                    stats.folderError = e.javaClass.simpleName
+                }
                 runCatching { Log.w(TAG, "Error scanning SAF call recordings tree URI: $treeUriString", e) }
             }
         }
@@ -662,7 +943,8 @@ object CallRecordingLocator {
         parentDocId: String,
         parentPath: String,
         depth: Int,
-        out: MutableList<CandidateFile>
+        out: MutableList<CandidateFile>,
+        stats: ScanStats
     ) {
         if (depth > MAX_SAF_DEPTH || out.size >= MAX_SCAN_FILES) return
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
@@ -674,39 +956,48 @@ object CallRecordingLocator {
             DocumentsContract.Document.COLUMN_LAST_MODIFIED
         )
 
-        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-            val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-            val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-            val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+        try {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                if (depth == 0) stats.rootSucceeded = true
+                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
 
-            while (cursor.moveToNext() && out.size < MAX_SCAN_FILES) {
-                val docId = if (idIdx >= 0) cursor.getString(idIdx) ?: continue else continue
-                val name = if (nameIdx >= 0) cursor.getString(nameIdx) ?: "" else ""
-                val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else ""
-                val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
-                val lastMod = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
+                while (cursor.moveToNext() && out.size < MAX_SCAN_FILES) {
+                    val docId = if (idIdx >= 0) cursor.getString(idIdx) ?: continue else continue
+                    val name = if (nameIdx >= 0) cursor.getString(nameIdx) ?: "" else ""
+                    val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else ""
+                    val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
+                    val lastMod = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
 
-                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                    // Skip hidden system/cache folders like .thumbnails
-                    if (name.startsWith(".")) continue
-                    val nextPath = if (parentPath.isBlank()) name else "$parentPath/$name"
-                    scanSafDirectory(context, treeUri, docId, nextPath, depth + 1, out)
-                } else if (isAudioFile(name, mime)) {
-                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                    out.add(
-                        CandidateFile(
-                            uri = docUri,
-                            displayName = name,
-                            mimeType = resolveMimeType(name, mime),
-                            sizeBytes = size,
-                            lastModifiedMs = lastMod,
-                            parentPath = parentPath
+                    if (mime.equals(DocumentsContract.Document.MIME_TYPE_DIR, ignoreCase = true)) {
+                        // Skip hidden/system/media folders that never hold call recordings
+                        if (name.startsWith(".") || name.lowercase(Locale.US) in SKIP_SYSTEM_DIRS) continue
+                        val nextPath = if (parentPath.isBlank()) name else "$parentPath/$name"
+                        scanSafDirectory(context, treeUri, docId, nextPath, depth + 1, out, stats)
+                    } else if (isAudioFile(name, mime)) {
+                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                        out.add(
+                            CandidateFile(
+                                uri = docUri,
+                                displayName = name,
+                                mimeType = resolveMimeType(name, mime),
+                                sizeBytes = size,
+                                lastModifiedMs = lastMod,
+                                parentPath = parentPath
+                            )
                         )
-                    )
+                    }
                 }
             }
+        } catch (e: Exception) {
+            // Isolate per-directory failures so one restricted subfolder never aborts the whole scan
+            if (depth == 0 && !stats.rootSucceeded) {
+                stats.folderError = e.javaClass.simpleName
+            }
+            runCatching { Log.w(TAG, "Skipping unreadable SAF folder '$parentPath' (depth=$depth): ${e.message}") }
         }
     }
 

@@ -108,6 +108,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -321,16 +322,25 @@ fun ClientHomeScreen(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri != null) {
-            try {
+            val permGranted = try {
                 context.contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
-            } catch (_: Exception) {}
+                true
+            } catch (_: SecurityException) {
+                CallRecordingLocator.hasPersistedReadPermission(context, uri.toString())
+            } catch (_: Exception) {
+                CallRecordingLocator.hasPersistedReadPermission(context, uri.toString())
+            }
             viewModel.setCallRecordingsTreeUri(uri.toString())
             Toast.makeText(
                 context,
-                "Call recordings folder linked for P2P chunked streaming!",
+                if (permGranted) {
+                    "Call recordings folder linked for P2P chunked streaming!"
+                } else {
+                    "Folder selected, but persistent read permission was denied. Please pick a recordings subfolder."
+                },
                 Toast.LENGTH_SHORT
             ).show()
         }
@@ -1889,10 +1899,21 @@ private fun ClientSmartToolsTab(
     onConfigureAutoStart: () -> Unit,
     onOpenPermissionSheet: () -> Unit
 ) {
-    var detectedRecordingCount by remember { mutableStateOf<Int?>(null) }
-    LaunchedEffect(callRecordingsTreeUri) {
-        detectedRecordingCount = withContext(Dispatchers.IO) {
-            CallRecordingLocator.countAvailableRecordings(context, callRecordingsTreeUri)
+    var folderStatus by remember { mutableStateOf<com.example.recording.FolderScanSummary?>(null) }
+    var folderRefreshTick by remember { mutableIntStateOf(0) }
+    val tabLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(tabLifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                folderRefreshTick++
+            }
+        }
+        tabLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { tabLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(callRecordingsTreeUri, folderRefreshTick) {
+        folderStatus = withContext(Dispatchers.IO) {
+            CallRecordingLocator.inspectFolderStatus(context, callRecordingsTreeUri)
         }
     }
     Column(
@@ -2198,6 +2219,49 @@ private fun ClientSmartToolsTab(
                 Spacer(modifier = Modifier.height(14.dp))
 
                 // P2P Call Recording Folder (Zero DB Audio Storage)
+                val recStatus = folderStatus
+                val isFolderLinked = !callRecordingsTreeUri.isNullOrBlank()
+                val isFolderHealthy = isFolderLinked && (recStatus?.permissionValid != false) && (recStatus?.fileCount ?: 0) > 0
+                val folderNeedsAttention = isFolderLinked && recStatus != null && (!recStatus.permissionValid || recStatus.fileCount == 0)
+                val folderAccent = when {
+                    isFolderHealthy -> EmeraldBright
+                    folderNeedsAttention -> AmberWarning
+                    else -> CyanTertiary
+                }
+                val folderStatusTint = when {
+                    isFolderHealthy -> EmeraldBright
+                    folderNeedsAttention -> AmberWarning
+                    else -> TextSecondary
+                }
+                val folderBorderColor = when {
+                    isFolderHealthy -> EmeraldPrimary.copy(alpha = 0.6f)
+                    folderNeedsAttention -> AmberWarning.copy(alpha = 0.7f)
+                    else -> CyanTertiary.copy(alpha = 0.6f)
+                }
+                val folderBtnLabel = when {
+                    isFolderLinked && recStatus?.permissionValid == false -> "Re-link"
+                    isFolderLinked -> "Change"
+                    else -> "Link Folder"
+                }
+                val folderStatusText = when {
+                    isFolderLinked && recStatus != null && !recStatus.permissionValid -> {
+                        "Permission expired • Tap Re-link to restore P2P access"
+                    }
+                    isFolderLinked && recStatus != null && recStatus.fileCount == 0 -> {
+                        val err = recStatus.folderError?.let { " ($it)" } ?: ""
+                        "Linked, but 0 audio files found$err • ${CallRecordingLocator.getOemFolderHint()}"
+                    }
+                    isFolderLinked -> {
+                        val count = recStatus?.fileCount ?: 0
+                        "Linked ✓ • $count audio file(s) ready for P2P chunked streaming"
+                    }
+                    (recStatus?.fileCount ?: 0) > 0 -> {
+                        "${recStatus?.fileCount} local recording(s) ready • Link system folder for OEM dialer recordings"
+                    }
+                    else -> {
+                        "${CallRecordingLocator.getOemFolderHint()} — streams P2P in chunks, never stored in DB"
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -2210,46 +2274,31 @@ private fun ClientSmartToolsTab(
                             fontWeight = FontWeight.Bold,
                             color = TextPrimary
                         )
-                        val folderStatusText = when {
-                            !callRecordingsTreeUri.isNullOrBlank() -> {
-                                val count = detectedRecordingCount ?: 0
-                                "Linked ✓ • $count audio file(s) ready for P2P chunked streaming"
-                            }
-                            (detectedRecordingCount ?: 0) > 0 -> {
-                                "${detectedRecordingCount} local recording(s) ready • Link system folder for OEM dialer recordings"
-                            }
-                            else -> {
-                                "${CallRecordingLocator.getOemFolderHint()} — streams P2P in chunks, never stored in DB"
-                            }
-                        }
                         Text(
                             text = folderStatusText,
                             fontSize = 11.5.sp,
-                            color = if (!callRecordingsTreeUri.isNullOrBlank()) EmeraldBright else TextSecondary
+                            color = folderStatusTint
                         )
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     OutlinedButton(
                         onClick = onPickRecordingFolder,
                         shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(
-                            1.dp,
-                            if (!callRecordingsTreeUri.isNullOrBlank()) EmeraldPrimary.copy(alpha = 0.6f) else CyanTertiary.copy(alpha = 0.6f)
-                        ),
+                        border = BorderStroke(1.dp, folderBorderColor),
                         modifier = Modifier.testTag("link_call_recording_folder_button")
                     ) {
                         Icon(
                             imageVector = Icons.Default.FolderOpen,
                             contentDescription = "Link Call Recordings Folder",
-                            tint = if (!callRecordingsTreeUri.isNullOrBlank()) EmeraldBright else CyanTertiary,
+                            tint = folderAccent,
                             modifier = Modifier.size(15.dp)
                         )
                         Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = if (!callRecordingsTreeUri.isNullOrBlank()) "Change" else "Link Folder",
+                            text = folderBtnLabel,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (!callRecordingsTreeUri.isNullOrBlank()) EmeraldBright else CyanTertiary
+                            color = folderAccent
                         )
                     }
                 }

@@ -367,7 +367,7 @@ private fun ExpandedRecordingPlayer(
                         text = subtitle,
                         fontSize = 11.sp,
                         color = if (isError) TextPrimary.copy(alpha = 0.85f) else CyanTertiary,
-                        maxLines = 2,
+                        maxLines = if (isError) 5 else 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }

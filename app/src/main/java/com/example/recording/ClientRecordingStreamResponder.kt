@@ -161,33 +161,35 @@ class ClientRecordingStreamResponder(
                 }
 
                 val treeUri = preferencesRepository.callRecordingsTreeUriFlow.firstOrNull()
-                val recording = CallRecordingLocator.findRecordingForCall(
+                val matchResult = CallRecordingLocator.findRecordingWithDiagnostics(
                     context = context,
                     treeUriString = treeUri,
                     callId = request.callId,
                     phoneNumber = request.phoneNumber,
                     contactName = request.contactName,
                     callTimestampMs = request.callTimestamp,
-                    durationSeconds = request.callDurationSeconds
+                    durationSeconds = request.callDurationSeconds,
+                    preferredFileName = request.preferredFileName
                 )
 
-                if (recording == null) {
-                    if (isFallbackResponder) {
-                        // Wait slightly longer so any other paired client that DOES have the file can claim it first
-                        delay(2_200L)
-                        val recheck = signalingSource.getSessionOnce(sessionId)
-                        if (recheck == null || recheck.status != RecordingStreamStatus.REQUESTED) {
-                            return@launch
+                val recording = when (matchResult) {
+                    is RecordingMatchResult.Found -> matchResult.recording
+                    is RecordingMatchResult.NotFound -> {
+                        if (isFallbackResponder) {
+                            // Wait slightly longer so any other paired client that DOES have the file can claim it first
+                            delay(2_200L)
+                            val recheck = signalingSource.getSessionOnce(sessionId)
+                            if (recheck == null || recheck.status != RecordingStreamStatus.REQUESTED) {
+                                return@launch
+                            }
                         }
+                        Log.w(
+                            TAG,
+                            "Recording not found for call=${request.callId} (scanned=${matchResult.totalFilesScanned}, permValid=${matchResult.permissionValid}): ${matchResult.message}"
+                        )
+                        signalingSource.markError(sessionId, matchResult.message)
+                        return@launch
                     }
-                    val hint = if (treeUri.isNullOrBlank()) {
-                        "No local recording found. Link your Call Recordings folder on the Client phone (${CallRecordingLocator.getOemFolderHint()})."
-                    } else {
-                        "No recording file matched this call on the Client phone."
-                    }
-                    Log.w(TAG, "Recording not found for call=${request.callId}: $hint")
-                    signalingSource.markError(sessionId, hint)
-                    return@launch
                 }
 
                 val paused = AtomicBoolean(false)

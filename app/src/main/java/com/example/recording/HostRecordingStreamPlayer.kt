@@ -312,6 +312,7 @@ class HostRecordingStreamPlayer(
                         contactName = call.contactName,
                         callTimestamp = call.timestamp,
                         callDurationSeconds = call.durationSeconds,
+                        preferredFileName = call.recordingFileName,
                         status = RecordingStreamStatus.REQUESTED,
                         offer = offerSdp,
                         iceCandidatesHost = initialCandidates

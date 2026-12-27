@@ -367,4 +367,173 @@ class P2pRecordingAndFailoverTest {
         )
         assertEquals("0s missed call must NOT grab an unrelated recording 70s later", Long.MIN_VALUE, missedCallScore)
     }
+
+    @Test
+    fun callRecordingLocator_handlesPreferredFileNameAmPmUsDateEpochAndTimezoneSkew() {
+        val callStartMs = localTimeMs(2026, 12, 15, 14, 30, 22)
+        val phone = "+91 98765 43210"
+        val contact = "Rahul Sharma"
+
+        // 1. preferredFileName exact match (case-insensitive) wins immediately even with zero timestamps
+        val preferredScore = CallRecordingLocator.scoreCandidate(
+            displayName = "custom_dialer_note.m4a",
+            parentPath = "",
+            sizeBytes = 64_000L,
+            lastModifiedMs = 0L,
+            callId = "call_pref",
+            phoneNumber = phone,
+            contactName = contact,
+            callTimestampMs = callStartMs,
+            durationSeconds = 45,
+            preferredFileName = "CUSTOM_DIALER_NOTE.M4A"
+        )
+        assertEquals(Long.MAX_VALUE - 1L, preferredScore)
+
+        // 2. 12-hour AM/PM filename (02:30:22 PM == 14:30:22)
+        val pmScore = CallRecordingLocator.scoreCandidate(
+            displayName = "Call_2026-12-15_02.30.22_PM.m4a",
+            parentPath = "Call",
+            sizeBytes = 90_000L,
+            lastModifiedMs = 0L,
+            callId = "c_pm",
+            phoneNumber = phone,
+            contactName = contact,
+            callTimestampMs = callStartMs,
+            durationSeconds = 60
+        )
+        assertTrue("12-hour PM filename should match 14:30 call", pmScore > 400_000L)
+
+        // Verify AM file does NOT mistakenly match the 14:30 PM call
+        val amScore = CallRecordingLocator.scoreCandidate(
+            displayName = "Call_2026-12-15_02.30.22_AM.m4a",
+            parentPath = "Call",
+            sizeBytes = 90_000L,
+            lastModifiedMs = 0L,
+            callId = "c_am",
+            phoneNumber = phone,
+            contactName = contact,
+            callTimestampMs = callStartMs,
+            durationSeconds = 60
+        )
+        assertEquals("AM file must NOT match PM call", Long.MIN_VALUE, amScore)
+
+        // 3. US MM-DD-YYYY format (12-15-2026)
+        val usDateScore = CallRecordingLocator.scoreCandidate(
+            displayName = "rec_12-15-2026_14-30-22.m4a",
+            parentPath = "Recordings",
+            sizeBytes = 75_000L,
+            lastModifiedMs = 0L,
+            callId = "c_us",
+            phoneNumber = phone,
+            contactName = contact,
+            callTimestampMs = callStartMs,
+            durationSeconds = 60
+        )
+        assertTrue("US MM-DD-YYYY filename should match", usDateScore > 400_000L)
+
+        // 4. Unix epoch seconds filename
+        val epochSec = callStartMs / 1000L
+        val epochScore = CallRecordingLocator.scoreCandidate(
+            displayName = "call_$epochSec.m4a",
+            parentPath = "ACR",
+            sizeBytes = 80_000L,
+            lastModifiedMs = 0L,
+            callId = "c_epoch",
+            phoneNumber = phone,
+            contactName = contact,
+            callTimestampMs = callStartMs,
+            durationSeconds = 60
+        )
+        assertTrue("Unix epoch seconds filename should match", epochScore > 400_000L)
+
+        // 5. UTC filename offset by exactly 5h30m (e.g. IST vs UTC) with matching phone number
+        val utcFormatted = "Call_+919876543210_2026-12-15_09-00-22.m4a"
+        val tzSkewScore = CallRecordingLocator.scoreCandidate(
+            displayName = utcFormatted,
+            parentPath = "Call",
+            sizeBytes = 100_000L,
+            lastModifiedMs = 0L,
+            callId = "c_tz",
+            phoneNumber = phone,
+            contactName = contact,
+            callTimestampMs = callStartMs,
+            durationSeconds = 60
+        )
+        assertTrue("Exact 5h30m UTC-vs-IST phone-matched filename should recover", tzSkewScore > 200_000L)
+
+        // 6. Phone-matched file with NO timestamp and lastModified=0
+        val noTsScore = CallRecordingLocator.scoreCandidate(
+            displayName = "recording_+919876543210.m4a",
+            parentPath = "Call",
+            sizeBytes = 70_000L,
+            lastModifiedMs = 0L,
+            callId = "c_nots",
+            phoneNumber = phone,
+            contactName = contact,
+            callTimestampMs = callStartMs,
+            durationSeconds = 60
+        )
+        assertTrue("Phone-matched file without any timestamp should still match as fallback", noTsScore > 0L)
+    }
+
+    @Test
+    fun callRecordingLocator_diagnosticsAndSessionPreferredFileName() {
+        val expiredMsg = CallRecordingLocator.buildNotFoundDiagnosticMessage(
+            isFolderLinked = true,
+            permissionValid = false,
+            totalFilesScanned = 0,
+            folderError = "SecurityException",
+            phoneNumber = "+919876543210",
+            contactName = "Rahul",
+            callTimestampMs = localTimeMs(2026, 12, 15, 14, 30, 0),
+            closestFileName = null
+        )
+        assertTrue(expiredMsg.contains("permission expired", ignoreCase = true))
+
+        val emptyMsg = CallRecordingLocator.buildNotFoundDiagnosticMessage(
+            isFolderLinked = true,
+            permissionValid = true,
+            totalFilesScanned = 0,
+            folderError = null,
+            phoneNumber = "+919876543210",
+            contactName = "Rahul",
+            callTimestampMs = localTimeMs(2026, 12, 15, 14, 30, 0),
+            closestFileName = null
+        )
+        assertTrue(emptyMsg.contains("0 audio files", ignoreCase = true))
+
+        val mismatchMsg = CallRecordingLocator.buildNotFoundDiagnosticMessage(
+            isFolderLinked = true,
+            permissionValid = true,
+            totalFilesScanned = 14,
+            folderError = null,
+            phoneNumber = "+919876543210",
+            contactName = "Rahul",
+            callTimestampMs = localTimeMs(2026, 12, 15, 14, 30, 0),
+            closestFileName = "Other_20261215_110000.m4a"
+        )
+        assertTrue(mismatchMsg.contains("Scanned 14 recording(s)"))
+        assertTrue(mismatchMsg.contains("Other_20261215_110000.m4a"))
+
+        val session = RecordingStreamSession(
+            sessionId = "s_pref",
+            preferredFileName = "Call_Rahul_261215_143022.m4a"
+        )
+        val restored = RecordingStreamSession.fromMap(session.toMap())
+        assertEquals("Call_Rahul_261215_143022.m4a", restored.preferredFileName)
+
+        // Generic placeholder contact names must never match unrelated timezone-skewed recordings
+        val unknownCollision = CallRecordingLocator.scoreCandidate(
+            displayName = "Call_Unknown_2026-12-15_09-00-22.m4a",
+            parentPath = "Call",
+            sizeBytes = 85_000L,
+            lastModifiedMs = 0L,
+            callId = "c_unk",
+            phoneNumber = "",
+            contactName = "Unknown Caller",
+            callTimestampMs = localTimeMs(2026, 12, 15, 14, 30, 22),
+            durationSeconds = 60
+        )
+        assertEquals(Long.MIN_VALUE, unknownCollision)
+    }
 }
